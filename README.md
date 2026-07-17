@@ -1,34 +1,40 @@
-# Cotizador Casa Diseño V1
+# Cotizador Casa Diseño V1.1
 
-Aplicación web estática funcional basada en el archivo `Productos para actualizar (tableros).xlsx`.
+Aplicación estática demostrativa para cotizar tableros, piezas, tapacantos, servicios y hojas de corte.
 
-## Incluye
-- 270 productos con código, descripción y precio base neto.
-- Perfiles demo: cliente, vendedor y administrador.
-- Catálogo filtrable.
-- Creación y almacenamiento local de proyectos.
-- Listado de cortes.
-- Tapacanto distinto en cada uno de los cuatro cantos.
-- Estimación preliminar de tableros por superficie + 12% de merma.
-- Cálculo neto, IVA y total.
-- Panel administrativo y cambio de estados.
-- Exportación CSV.
+## Novedades V1.1
+- Campos obligatorios: proyecto, cliente, RUT y estado.
+- Estados simplificados: Cotización, Venta y Producción.
+- Materiales agrupados en Melamina 15MM, Melamina 18MM, Tableros EGR y Otros tableros.
+- Tapacantos agrupados por PVC/ABS y espesores.
+- Aplicación del mismo tapacanto en cuatro cantos y sugerencia por coincidencia de color.
+- Importación Excel y descarga de plantilla.
+- Optimización preliminar tipo guillotina con pérdida de sierra de 2 mm.
+- Descuento de espesores de tapacanto en medidas de corte.
+- Hoja de corte exportable a PDF.
+- Resumen separado de tableros, tapacantos, corte y servicio de tapacanto.
+- Soporte de imágenes ampliables por SKU.
 
-## Ejecutar localmente
-No abrir `index.html` directamente porque el navegador puede bloquear `products.json`.
+## Imágenes de productos
+Crear una carpeta `images` y cargar cada fotografía o textura oficial con el código SKU como nombre, por ejemplo:
 
-```bash
-python -m http.server 8000
-```
-Abrir http://localhost:8000
+`images/62-EGGER-1502.jpg`
 
-## Publicar en Render
-1. Subir esta carpeta a un repositorio de GitHub.
-2. En Render seleccionar **New > Static Site**.
-3. Conectar el repositorio.
-4. Build Command: dejar vacío.
-5. Publish Directory: `.`
-6. Publicar.
+La aplicación muestra un marcador cuando la imagen no está disponible. Para representar correctamente la placa completa, usar imágenes rectangulares de alta resolución y proporción equivalente al tablero.
 
-## Antes de uso productivo
-La V1 utiliza localStorage y un cálculo preliminar. Para producción se debe conectar Supabase, autenticación real, inventario, optimizador de corte, generación PDF, correos transaccionales y Mercado Pago con webhook.
+## Importación Excel
+Columnas reconocidas:
+- Pieza
+- Cantidad
+- Largo mm
+- Ancho mm
+- Código material
+- Veta
+
+## Publicación en Render
+- Tipo: Static Site
+- Build Command: vacío
+- Publish Directory: `.`
+
+## Advertencia técnica
+El algoritmo incluido es una optimización preliminar tipo estantería/guillotina. Antes de liberar órdenes a producción debe validarse contra las restricciones reales de la seccionadora, veta, escuadrado, refilos, secuencia de cortes y retazos reutilizables.
