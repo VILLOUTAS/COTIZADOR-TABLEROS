@@ -1,40 +1,79 @@
-# Cotizador Casa Diseño V1.1
+# Cotizador online — Casa Diseño Multiespacio
 
-Aplicación estática demostrativa para cotizar tableros, piezas, tapacantos, servicios y hojas de corte.
+Aplicación web ejecutable para cotizar tableros, ingresar o importar piezas,
+configurar tapacantos y obtener un plano de corte.
 
-## Novedades V1.1
-- Campos obligatorios: proyecto, cliente, RUT y estado.
-- Estados simplificados: Cotización, Venta y Producción.
-- Materiales agrupados en Melamina 15MM, Melamina 18MM, Tableros EGR y Otros tableros.
-- Tapacantos agrupados por PVC/ABS y espesores.
-- Aplicación del mismo tapacanto en cuatro cantos y sugerencia por coincidencia de color.
-- Importación Excel y descarga de plantilla.
-- Optimización preliminar tipo guillotina con pérdida de sierra de 2 mm.
-- Descuento de espesores de tapacanto en medidas de corte.
-- Hoja de corte exportable a PDF.
-- Resumen separado de tableros, tapacantos, corte y servicio de tapacanto.
-- Soporte de imágenes ampliables por SKU.
+## Ejecutar en el computador
 
-## Imágenes de productos
-Crear una carpeta `images` y cargar cada fotografía o textura oficial con el código SKU como nombre, por ejemplo:
+Requiere Node.js 20 o superior.
 
-`images/62-EGGER-1502.jpg`
+```bash
+npm install
+npm run dev
+```
 
-La aplicación muestra un marcador cuando la imagen no está disponible. Para representar correctamente la placa completa, usar imágenes rectangulares de alta resolución y proporción equivalente al tablero.
+Abrir la dirección que aparece en la consola.
 
-## Importación Excel
-Columnas reconocidas:
-- Pieza
-- Cantidad
-- Largo mm
-- Ancho mm
-- Código material
-- Veta
+## Compilar
 
-## Publicación en Render
-- Tipo: Static Site
-- Build Command: vacío
-- Publish Directory: `.`
+```bash
+npm test
+npm run build
+```
 
-## Advertencia técnica
-El algoritmo incluido es una optimización preliminar tipo estantería/guillotina. Antes de liberar órdenes a producción debe validarse contra las restricciones reales de la seccionadora, veta, escuadrado, refilos, secuencia de cortes y retazos reutilizables.
+La versión lista para publicar queda en `dist/`.
+
+Este paquete ya incluye una compilación verificada. Para revisarla sin volver a
+compilar:
+
+```bash
+python3 -m http.server 8080 -d dist
+```
+
+Luego abrir `http://localhost:8080`.
+
+## Publicar desde GitHub
+
+1. Crear un repositorio vacío.
+2. Copiar todos los archivos de esta carpeta.
+3. Ejecutar:
+
+```bash
+git init
+git add .
+git commit -m "Cotizador Casa Diseño"
+git branch -M main
+git remote add origin URL_DEL_REPOSITORIO
+git push -u origin main
+```
+
+El flujo `.github/workflows/pages.yml` compila y publica automáticamente la
+aplicación en GitHub Pages. En GitHub, configurar **Settings → Pages → Source**
+como **GitHub Actions**.
+
+## Alcance incluido
+
+- Logo Casa Diseño Multiespacio.
+- Datos obligatorios del proyecto y validación de RUT chileno.
+- Selección progresiva de categoría y producto.
+- Veta longitudinal, transversal o sin veta mediante iconos.
+- Ingreso manual e importación Excel con revisión previa.
+- Tapacantos agrupados por material y espesor.
+- Descuento del espesor de tapacanto en la medida de corte.
+- Subtotales de tableros, tapacantos, corte y servicio de tapacanto; IVA 19 %.
+- Optimización que prioriza cortes longitudinales completos con sierra de 2 mm.
+- Plano con código, nombre, medidas parciales y acumulativas, veta y tapacantos.
+- Exportación PDF, guardado local de proyectos y estados Cotización/Venta/Producción.
+
+Los productos y precios de `src/data.js` son demostrativos y deben reemplazarse
+por el catálogo comercial vigente antes de usar la aplicación en producción.
+
+## Formato Excel
+
+La aplicación incluye un botón para descargar una plantilla. Reconoce las
+columnas: `codigo`, `nombre`, `largo`, `ancho`, `cantidad`, `veta` y `notas`.
+
+## Fuera de esta versión
+
+Pago en línea, reserva automática de stock, integración con CortePerfecto,
+envíos por WhatsApp/correo y administración avanzada de retazos.

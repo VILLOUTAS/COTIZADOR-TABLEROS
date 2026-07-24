@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 96" role="img" aria-labelledby="title">
+  <title id="title">Casa Diseño Multiespacio</title>
+  <rect width="420" height="96" rx="14" fill="#10243d"/>
+  <path d="M28 57V37l25-18 25 18v20" fill="none" stroke="#c69b5e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M40 58V43h26v15" fill="none" stroke="#fff" stroke-width="4"/>
+  <text x="96" y="43" fill="#fff" font-family="Arial, sans-serif" font-size="25" font-weight="700" letter-spacing="1">CASA DISEÑO</text>
+  <text x="97" y="68" fill="#c69b5e" font-family="Arial, sans-serif" font-size="16" letter-spacing="4">MULTIESPACIO</text>
+</svg>
