@@ -2,4 +2,10 @@ services:
   - type: web
     name: cotizador-casa-diseno
     runtime: static
-    staticPublishPath: .
+    buildCommand: npm ci && npm run test && npm run build
+    staticPublishPath: ./dist
+    autoDeployTrigger: commit
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html

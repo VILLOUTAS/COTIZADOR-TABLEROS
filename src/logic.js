@@ -211,7 +211,7 @@ function lineDash(style) {
   return [];
 }
 
-export function drawCutPlan(canvas, plate, material, edgeBands) {
+export function drawCutPlan(canvas, plate, material, edgeBands, logoImage) {
   const ctx = canvas.getContext("2d");
   const width = 1200;
   const height = 820;
@@ -229,15 +229,22 @@ export function drawCutPlan(canvas, plate, material, edgeBands) {
 
   ctx.fillStyle = "#f7f4ed";
   ctx.fillRect(0, 0, width, height);
+  if (logoImage?.complete && logoImage.naturalWidth) {
+    ctx.drawImage(logoImage, 38, 13, 190, 68);
+  } else {
+    ctx.fillStyle = "#10243d";
+    ctx.font = "700 26px Arial";
+    ctx.fillText("CASA DISEÑO", 38, 42);
+  }
   ctx.fillStyle = "#10243d";
-  ctx.font = "700 26px Arial";
-  ctx.fillText("CASA DISEÑO · PLANO DE CORTE", 38, 42);
+  ctx.font = "700 18px Arial";
+  ctx.fillText("PLANO DE CORTE", 250, 41);
   ctx.fillStyle = "#6f7782";
   ctx.font = "15px Arial";
   ctx.fillText(
     `${material.brand} ${material.name} · Placa ${plate.index} · ${material.plateLength} × ${material.plateWidth} mm`,
-    39,
-    68,
+    250,
+    65,
   );
 
   ctx.fillStyle = "#fff";

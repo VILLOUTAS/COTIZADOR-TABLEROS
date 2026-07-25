@@ -51,6 +51,33 @@ El flujo `.github/workflows/pages.yml` compila y publica automáticamente la
 aplicación en GitHub Pages. En GitHub, configurar **Settings → Pages → Source**
 como **GitHub Actions**.
 
+## Publicar en Render
+
+Esta aplicación debe publicarse como **Static Site**, no publicando directamente
+la raíz del repositorio.
+
+Configuración recomendada:
+
+```text
+Build Command: npm ci && npm run build
+Publish Directory: dist
+```
+
+El archivo `render.yaml` incluido deja estos valores configurados si se crea el
+servicio mediante **New → Blueprint**.
+
+Si ya existe en Render como **Web Service**, también es compatible:
+
+```text
+Build Command: npm ci && npm run build
+Start Command: npm start
+```
+
+Después de cambiar la configuración, usar **Manual Deploy → Clear build cache &
+deploy**. Publicar la carpeta raíz o usar `npm run dev` en producción provoca
+que el navegador no encuentre los módulos compilados y puede mostrar una
+pantalla en blanco.
+
 ## Alcance incluido
 
 - Logo Casa Diseño Multiespacio.

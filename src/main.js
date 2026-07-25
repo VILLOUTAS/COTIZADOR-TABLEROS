@@ -178,7 +178,7 @@ function shell(content) {
   return `
     <div class="shell">
       <aside class="sidebar">
-        <img src="./logo.svg" class="brand-logo" alt="Casa Diseño Multiespacio" />
+        <img src="./logo-casa-diseno.png" class="brand-logo" alt="Casa Diseño Multiespacio" />
         <button class="primary sidebar-new" data-action="new">＋ Nueva cotización</button>
         <nav aria-label="Etapas del cotizador">
           ${steps
@@ -510,10 +510,18 @@ function render() {
   app.innerHTML = shell(views[state.step]());
   if (state.step === 4 && latestResult) {
     requestAnimationFrame(() => {
-      latestResult.plates.forEach((plate) => {
-        const canvas = document.querySelector(`#plan-${plate.index}`);
-        if (canvas) drawCutPlan(canvas, plate, selectedMaterial(), edgeBands);
-      });
+      const logo = document.querySelector(".brand-logo");
+      const drawPlans = () =>
+        latestResult.plates.forEach((plate) => {
+          const canvas = document.querySelector(`#plan-${plate.index}`);
+          if (canvas) {
+            drawCutPlan(canvas, plate, selectedMaterial(), edgeBands, logo);
+          }
+        });
+      drawPlans();
+      if (logo && !logo.complete) {
+        logo.addEventListener("load", drawPlans, { once: true });
+      }
     });
   }
 }
