@@ -1,0 +1,91 @@
+COTIZADOR CASA DISEÑO V3.1.0 — ACTUALIZACIÓN SEGURA
+
+1. Descomprime este paquete.
+2. Reemplaza el contenido del repositorio GitHub con todos estos archivos.
+3. Confirma los cambios en la rama main.
+4. Si el Web Service V2 ya existe, Render desplegará automáticamente el nuevo
+   commit. También puedes usar Manual Deploy > Deploy latest commit.
+5. Espera a que el despliegue indique Live y abre su URL.
+
+SI TODAVÍA NO EXISTE EL WEB SERVICE V2
+
+1. En Render entra a New > Blueprint.
+2. Selecciona el repositorio.
+3. Render leerá render.yaml y creará:
+   - Web Service: cotizador-casa-diseno-v2
+   - PostgreSQL: cotizador-casa-diseno-v2-db
+4. En la primera pantalla crea la cuenta Administrador.
+
+IMPORTANTE
+
+- Esta actualización conserva usuarios, proyectos, imágenes y cotizaciones.
+- Debe desplegarse sobre el mismo Web Service y la misma DATABASE_URL.
+- No crear una base nueva ni cambiar DATABASE_URL durante esta actualización.
+- Antes de publicar, generar un respaldo de PostgreSQL.
+- La migración agrega campos y estados; no elimina tablas ni registros.
+- No intentes cambiar el servicio anterior de Static Site a Web Service:
+  Render no permite modificar el tipo de un servicio existente.
+- No uses Publish Directory.
+- El comando de compilación es:
+  npm ci --include=dev && npm run test && npm run build
+- El comando de inicio es:
+  npm start
+- DATABASE_URL se configura automáticamente con el Blueprint.
+- No existe una clave predeterminada.
+- Las notificaciones internas funcionan sin configuración adicional.
+- La plantilla Excel dinámica se descarga directamente desde el paso Piezas.
+- Incluye los 145 tableros y 121 tapacantos, autocompleta tipo, producto y
+  dimensiones, permite un material distinto por fila y dispone de 499 filas.
+- El tipo de tablero es un filtro opcional: vacío muestra todos los productos;
+  seleccionado limita la lista al tipo correspondiente.
+- Permite seleccionar tapacantos distintos para L1, L2, A1 y A2, filtrando
+  primero por tipo y luego por producto.
+- Las filas dinámicas todavía vacías se ignoran al importar.
+- Al seleccionar el Excel, las filas válidas se incorporan inmediatamente al
+  listado de piezas; ya no existe una segunda confirmación.
+- Los tableros indicados en el Excel se agregan automáticamente al proyecto,
+  incluso si no se seleccionaron antes en el paso Material.
+- Un proyecto puede incluir varios tableros y cada pieza queda asignada a uno.
+- La plantilla utiliza tablero_seleccion y elimina las antiguas columnas
+  visibles de autocompletado E-F-G.
+- Todos los perfiles pueden guardar los proyectos que les corresponden.
+- El Administrador puede crear hasta 200 usuarios desde la plantilla Excel.
+- Cada usuario nuevo debe cambiar su clave temporal en el primer ingreso.
+- La pantalla Usuarios incluye la matriz de accesos de cada perfil.
+- Los tapacantos se identifican con T1/T2/T3, colores y patrones diferentes.
+- Las cotas interiores quedan separadas de las líneas de tapacanto.
+- El largo, ancho y cantidad se pueden editar directamente en el listado.
+- El paso 5 muestra la optimización y el listado de cada placa.
+- Cada hoja del PDF mantiene unidos el plano, el listado de esa placa y las
+  casillas de control para Corte, Enchape y Supervisión/Despacho.
+- Los códigos de pieza se asignan al generar la hoja de corte.
+- Los retazos se codifican y figuran en plano, listado y PDF.
+- Administrador y Producción pueden descargar etiquetas térmicas de 50 mm.
+- Los Clientes pueden autoregistrarse, elegir Comercial y solo ven sus pedidos.
+- Al enviar un pedido a Producción, el Comercial queda bloqueado para editar y
+  Producción recibe una alerta en el dashboard.
+- Las imágenes se cargan como un único ZIP desde Usuarios y se guardan en
+  PostgreSQL; no es necesario subir 200 archivos a GitHub.
+- Esta versión ya incluye catalog/IMAGENES_PRODUCTOS_V3.zip con 273 imágenes;
+  Render las importa automáticamente al iniciar y conserva imágenes
+  personalizadas existentes.
+- El flujo es Cotización > Facturación > Facturado y pagado > Producción >
+  Despacho > Entregado.
+- Incluye catálogo general público por categoría para tableros y tapacantos.
+- Los Visitantes cotizan sin cuenta ni PDF; Administración recibe el proyecto,
+  la alerta y el correo.
+- Los Clientes se autoregistran e ingresan automáticamente con sus datos
+  comerciales y dirección de proyecto.
+- Producción visualiza todo el CRM e interviene desde Facturado y pagado.
+- La hoja de corte indica ML de corte, ML de enchape, ML por tapacanto y deja
+  espacios para Cortador, Enchapador, Supervisor y Despachador.
+- Administrador y Producción disponen de un CRM con agenda, fechas de ejecución
+  y entrega, carga diaria/semanal/mensual, tableros completados y ML enchapados.
+- Para enviar correos, agrega en Render:
+  RESEND_API_KEY=<clave API>
+  NOTIFICATION_FROM_EMAIL=Casa Diseño <cotizaciones@tu-dominio.cl>
+  NOTIFICATION_TO_EMAIL=contacto@cdchile.cl
+- El correo de cada nueva cotización se dirige a contacto@cdchile.cl y a los
+  Administradores activos.
+
+Si prefieres configuración manual, revisa README.md.

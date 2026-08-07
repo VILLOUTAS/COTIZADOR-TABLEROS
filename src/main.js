@@ -1,6 +1,6 @@
 import "./style.css";
-import * as XLSX from "xlsx";
 import { jsPDF } from "jspdf";
+import { readSheet } from "read-excel-file/browser";
 
 import {
   categories,
@@ -11,18 +11,24 @@ import {
   statusLabels,
 } from "./data.js";
 import {
+  assignPieceCodes,
   clp,
   cutDimensions,
+  cutRateForMaterial,
   drawCutPlan,
   formatRut,
-  optimize,
+  parsePieceImportTable,
+  optimizeProject,
+  pieceFitsMaterial,
+  summarizeOptimizedPieces,
+  summarizePlateLeftovers,
+  summarizePlatePieces,
   validateRut,
 } from "./logic.js";
 
 const app = document.querySelector("#app");
-const STORAGE_KEY = "casa-diseno-cotizador-v1";
 const steps = [
-  ["Proyecto", "Datos obligatorios"],
+  ["Proyecto", "Cliente y estado"],
   ["Material", "Categoría y producto"],
   ["Piezas", "Manual o Excel"],
   ["Tapacantos", "Configuración por lado"],
@@ -33,18 +39,42 @@ function emptyState() {
   return {
     view: "quote",
     step: 0,
+    productionPeriod: "week",
     projectId: crypto.randomUUID(),
     project: {
       projectName: "",
       clientName: "",
       rut: "",
       status: "cotizacion",
+      projectAddress: "",
     },
+    contact: {
+      name: "",
+      email: "",
+      phone: "",
+      city: "",
+    },
+    submissionSource: "usuario",
+    visitorSubmitted: false,
+    visitorQuoteId: "",
+    assignedTo: "",
     categoryId: "",
+    catalogKind: "boards",
+    catalogEdgeGroup: "",
     materialId: "",
+    materialIds: [],
+    productSearch: "",
     defaultGrain: "longitudinal",
     pieces: [],
-    settings: { kerf: 2, cutRate: 900, bandingRate: 650 },
+    settings: {
+      kerf: 2,
+      melamineCutRate: 7500,
+      specialCutRate: 10500,
+      optimizationMode: "longitudinal",
+      boardDiscount: 0,
+      edgeDiscount: 0,
+      servicesDiscount: 0,
+    },
     importPreview: null,
     message: null,
   };
@@ -52,6 +82,21 @@ function emptyState() {
 
 let state = emptyState();
 let latestResult = null;
+let projectsCache = [];
+let usersCache = [];
+let notificationsCache = [];
+let commercialsCache = [];
+let bulkUserPreview = null;
+let imageImportResult = null;
+const auth = {
+  user: null,
+  csrfToken: "",
+  needsSetup: null,
+  loading: true,
+  error: "",
+  mode: "login",
+  visitor: false,
+};
 
 const safe = (value = "") =>
   String(value)
@@ -60,19 +105,147 @@ const safe = (value = "") =>
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
 
-const selectedMaterial = () =>
-  materials.find((item) => item.id === state.materialId);
+const selectedMaterials = () => {
+  const ids = state.materialIds?.length
+    ? state.materialIds
+    : state.materialId
+      ? [state.materialId]
+      : [];
+  return ids
+    .map((id) => materials.find((item) => item.id === id))
+    .filter(Boolean);
+};
 
-function getSavedProjects() {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-  } catch {
-    return [];
+const selectedMaterial = (id = state.materialId) =>
+  materials.find((item) => item.id === id) || selectedMaterials()[0];
+
+const materialImageUrl = (material) =>
+  `/api/material-images/${encodeURIComponent(material?.sku || material?.id || "")}`;
+
+async function api(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (options.body && typeof options.body !== "string") {
+    headers["content-type"] = "application/json";
+    options.body = JSON.stringify(options.body);
   }
+  if (auth.csrfToken && options.method && options.method !== "GET") {
+    headers["x-csrf-token"] = auth.csrfToken;
+  }
+  const response = await fetch(path, {
+    credentials: "same-origin",
+    ...options,
+    headers,
+  });
+  const payload =
+    response.status === 204 ? null : await response.json().catch(() => null);
+  if (!response.ok) throw new Error(payload?.error || "No fue posible completar la operación.");
+  return payload;
 }
 
-function setSavedProjects(projects) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
+async function loadProjects() {
+  const payload = await api("/api/projects");
+  projectsCache = payload.projects || [];
+}
+
+async function loadUsers() {
+  if (auth.user?.role !== "admin") return;
+  const payload = await api("/api/users");
+  usersCache = payload.users || [];
+}
+
+async function loadCommercials() {
+  if (!auth.user) return;
+  const payload = await api("/api/commercials");
+  commercialsCache = payload.commercials || [];
+}
+
+async function loadNotifications() {
+  if (!["admin", "comercial", "produccion"].includes(auth.user?.role)) return;
+  const payload = await api("/api/notifications");
+  notificationsCache = payload.notifications || [];
+}
+
+function unreadNotifications() {
+  return notificationsCache.filter((notification) => !notification.readAt)
+    .length;
+}
+
+function canCreateQuote() {
+  return Boolean(
+    auth.visitor ||
+      ["admin", "comercial", "cliente"].includes(auth.user?.role),
+  );
+}
+
+function newQuoteState() {
+  const fresh = emptyState();
+  if (auth.user?.role === "cliente") {
+    fresh.project.clientName =
+      auth.user.clientName || auth.user.fullName || "";
+    fresh.project.rut = auth.user.rut || "";
+    fresh.project.projectAddress = auth.user.projectAddress || "";
+    fresh.contact = {
+      name: auth.user.fullName || "",
+      email: auth.user.email || "",
+      phone: auth.user.phone || "",
+      city: auth.user.location || "",
+    };
+  }
+  if (auth.user?.role === "comercial") {
+    fresh.assignedTo = auth.user.id;
+  }
+  return fresh;
+}
+
+function canEditCurrent() {
+  if (auth.visitor) return !state.visitorSubmitted;
+  if (!auth.user) return false;
+  if (auth.user.role === "admin") return true;
+  if (auth.user.role === "produccion") {
+    return [
+      "facturado_pagado",
+      "produccion",
+      "despacho",
+      "entregado",
+    ].includes(state.project.status);
+  }
+  if (
+    auth.user.role === "comercial" &&
+    !["cotizacion", "facturacion"].includes(state.project.status)
+  ) {
+    return false;
+  }
+  if (auth.user.role === "cliente" && state.project.status !== "cotizacion") {
+    return false;
+  }
+  return true;
+}
+
+function statusEntriesForRole(
+  role = auth.user?.role,
+  currentStatus = state.project.status,
+) {
+  const entries = Object.entries(statusLabels);
+  let allowed;
+  if (!role || role === "cliente") allowed = ["cotizacion"];
+  else if (role === "admin") allowed = entries.map(([value]) => value);
+  else if (role === "produccion") {
+    if (currentStatus === "facturado_pagado") {
+      allowed = ["facturado_pagado", "produccion"];
+    } else if (currentStatus === "produccion") {
+      allowed = ["produccion", "despacho"];
+    } else if (currentStatus === "despacho") {
+      allowed = ["despacho", "entregado"];
+    }
+    else allowed = [currentStatus];
+  } else if (currentStatus === "cotizacion") {
+    allowed = ["cotizacion", "facturacion"];
+  } else if (currentStatus === "facturacion") {
+    allowed = ["facturacion", "facturado_pagado"];
+  } else {
+    allowed = [currentStatus];
+  }
+  return entries.filter(([value]) => allowed.includes(value));
 }
 
 function notify(text, type = "success") {
@@ -88,17 +261,31 @@ function notify(text, type = "success") {
 
 function validateCurrentStep() {
   if (state.step === 0) {
-    if (!state.project.projectName.trim() || !state.project.clientName.trim()) {
-      notify("Completa el nombre del proyecto y del cliente.", "error");
+    if (
+      auth.visitor &&
+      (!state.contact.name.trim() ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(state.contact.email) ||
+        state.contact.phone.trim().length < 7 ||
+        !state.contact.city.trim())
+    ) {
+      notify("Completa nombre, correo, teléfono y ciudad.", "error");
       return false;
     }
-    if (!validateRut(state.project.rut)) {
+    if (!state.project.clientName.trim()) {
+      notify("Completa el nombre del cliente.", "error");
+      return false;
+    }
+    if (state.project.rut.trim() && !validateRut(state.project.rut)) {
       notify("Ingresa un RUT chileno válido.", "error");
       return false;
     }
+    if (auth.user?.role === "cliente" && !state.assignedTo) {
+      notify("Selecciona el comercial que atenderá tu cotización.", "error");
+      return false;
+    }
   }
-  if (state.step === 1 && !selectedMaterial()) {
-    notify("Selecciona primero una categoría y después un producto.", "error");
+  if (state.step === 1 && selectedMaterials().length === 0) {
+    notify("Selecciona al menos un tablero para el proyecto.", "error");
     return false;
   }
   if (state.step === 2 && state.pieces.length === 0) {
@@ -114,41 +301,73 @@ function moveStep(delta) {
   render();
 }
 
-function saveProject(showMessage = true) {
+async function saveProject(showMessage = true) {
   if (
-    !state.project.projectName.trim() ||
     !state.project.clientName.trim() ||
-    !validateRut(state.project.rut) ||
-    !selectedMaterial() ||
+    (state.project.rut.trim() && !validateRut(state.project.rut)) ||
+    selectedMaterials().length === 0 ||
     state.pieces.length === 0
   ) {
     notify("Faltan datos obligatorios para guardar el proyecto.", "error");
     return false;
   }
-  const result = optimize(
-    selectedMaterial(),
+  if (auth.user?.role === "cliente" && !state.assignedTo) {
+    notify("Selecciona un comercial antes de guardar.", "error");
+    return false;
+  }
+  const result = optimizeProject(
+    selectedMaterials(),
     state.pieces,
     edgeBands,
     state.settings,
   );
-  const saved = getSavedProjects();
   const record = {
     id: state.projectId,
     project: state.project,
     categoryId: state.categoryId,
     materialId: state.materialId,
+    materialIds: state.materialIds,
     defaultGrain: state.defaultGrain,
     pieces: state.pieces,
     settings: state.settings,
+    assignedTo: state.assignedTo || null,
+    contact: state.contact,
+    submissionSource: auth.visitor ? "visitante" : state.submissionSource,
     summary: result.summary,
-    updatedAt: new Date().toISOString(),
   };
-  const index = saved.findIndex((item) => item.id === record.id);
-  if (index >= 0) saved[index] = record;
-  else saved.unshift(record);
-  setSavedProjects(saved);
-  if (showMessage) notify("Proyecto guardado correctamente.");
-  return true;
+  try {
+    if (auth.visitor) {
+      const payload = await api("/api/public/quotes", {
+        method: "POST",
+        body: record,
+      });
+      state.visitorSubmitted = true;
+      state.visitorQuoteId = payload.quote.id;
+      if (showMessage) {
+        notify(
+          `Cotización ${projectCode(payload.quote.id)} enviada. Administración fue notificada.`,
+        );
+      }
+      return true;
+    }
+    const exists = projectsCache.some((item) => item.id === state.projectId);
+    const payload = await api(
+      exists ? `/api/projects/${state.projectId}` : "/api/projects",
+      { method: exists ? "PATCH" : "POST", body: record },
+    );
+    state.projectId = payload.project.id;
+    const index = projectsCache.findIndex((item) => item.id === state.projectId);
+    if (index >= 0) projectsCache[index] = payload.project;
+    else projectsCache.unshift(payload.project);
+    if (!exists && ["admin", "comercial"].includes(auth.user?.role)) {
+      await loadNotifications();
+    }
+    if (showMessage) notify("Proyecto guardado correctamente.");
+    return true;
+  } catch (error) {
+    notify(error.message, "error");
+    return false;
+  }
 }
 
 function edgeOptions(selected = "") {
@@ -161,7 +380,7 @@ function edgeOptions(selected = "") {
           .filter((item) => item.group === group)
           .map(
             (edge) =>
-              `<option value="${edge.id}" ${edge.id === selected ? "selected" : ""}>${edge.sku} · ${edge.name}</option>`,
+              `<option value="${edge.id}" ${edge.id === selected ? "selected" : ""}>${edge.sku} · ${edge.name} · ${clp(edge.price)}/ml</option>`,
           )
           .join("")}</optgroup>`,
     ),
@@ -174,34 +393,209 @@ function grainIcon(grain) {
   return "✣";
 }
 
+const roleLabels = {
+  admin: "Administrador",
+  comercial: "Comercial",
+  produccion: "Producción",
+  cliente: "Cliente",
+};
+
+function accessView() {
+  const setup = auth.needsSetup;
+  const registering = !setup && auth.mode === "register";
+  return `
+    <main class="access-page">
+      <section class="access-brand">
+        <img src="./logo-casa-diseno.png" alt="Casa Diseño Multiespacio" />
+        <p>Cotizador, optimizador y gestión de proyectos</p>
+      </section>
+      <section class="card access-card">
+        <p class="eyebrow">${
+          setup
+            ? "CONFIGURACIÓN INICIAL"
+            : registering
+              ? "AUTOREGISTRO DE CLIENTE"
+              : "ACCESO SEGURO"
+        }</p>
+        <h1>${
+          setup
+            ? "Crear administrador"
+            : registering
+              ? "Crear mi cuenta"
+              : "Iniciar sesión"
+        }</h1>
+        <p>${
+          setup
+            ? "Esta cuenta controlará usuarios, cotizaciones y producción."
+            : registering
+              ? "Regístrate para crear, guardar y consultar únicamente tus propias cotizaciones."
+              : "Ingresa con tu cuenta o crea un acceso como cliente."
+        }</p>
+        <form id="${
+          setup ? "setup-form" : registering ? "register-form" : "login-form"
+        }" class="access-form">
+          ${
+            setup || registering
+              ? `<label>Nombre completo <em>*</em><input name="fullName" required autocomplete="name" /></label>`
+              : ""
+          }
+          <label>Correo <em>*</em><input name="email" type="email" required autocomplete="username" /></label>
+          ${
+            registering
+              ? `<label>Teléfono <em>*</em><input name="phone" type="tel" minlength="7" required autocomplete="tel" /></label>
+                <label>Ciudad <small>Opcional</small><input name="location" autocomplete="address-level2" /></label>
+                <label>Razón social <small>Solo si es empresa</small><input name="clientName" autocomplete="organization" /></label>
+                <label>RUT empresa <small>Obligatorio si indica razón social</small><input name="rut" /></label>
+                <label>Dirección de facturación <small>Obligatoria si es empresa</small><input name="billingAddress" autocomplete="street-address" /></label>
+                <label>Giro comercial <small>Obligatorio si es empresa</small><input name="businessActivity" /></label>
+                <label>Dirección del proyecto <em>*</em><input name="projectAddress" minlength="5" required /></label>`
+              : ""
+          }
+          <label>Clave <em>*</em><input name="password" type="password" minlength="10" required autocomplete="${
+            setup || registering ? "new-password" : "current-password"
+          }" /></label>
+          <small>${
+            setup || registering
+              ? "Usa al menos 10 caracteres."
+              : "La sesión se mantiene por 8 horas."
+          }</small>
+          ${auth.error ? `<div class="form-error">${safe(auth.error)}</div>` : ""}
+          <button class="primary" type="submit">${
+            setup
+              ? "Crear cuenta y continuar"
+              : registering
+                ? "Registrarme y continuar"
+                : "Ingresar"
+          }</button>
+          ${
+            setup
+              ? ""
+              : `<button class="ghost" type="button" data-action="toggle-access">${
+                  registering
+                    ? "Ya tengo una cuenta"
+                    : "Soy cliente nuevo: crear cuenta"
+                }</button>
+                <button class="secondary" type="button" data-action="visitor-access">Ver catálogo y cotizar como visitante</button>`
+          }
+        </form>
+      </section>
+    </main>`;
+}
+
+function passwordChangeView() {
+  return `
+    <main class="access-page">
+      <section class="access-brand">
+        <img src="./logo-casa-diseno.png" alt="Casa Diseño Multiespacio" />
+        <p>Protección de acceso</p>
+      </section>
+      <section class="card access-card">
+        <p class="eyebrow">PRIMER INGRESO</p>
+        <h1>Cambia tu clave temporal</h1>
+        <p>Antes de continuar debes definir una clave personal de al menos 10 caracteres.</p>
+        <form id="force-password-form" class="access-form">
+          <label>Nueva clave <em>*</em>
+            <input name="password" type="password" minlength="10" required autocomplete="new-password" />
+          </label>
+          <label>Confirmar nueva clave <em>*</em>
+            <input name="passwordConfirmation" type="password" minlength="10" required autocomplete="new-password" />
+          </label>
+          ${auth.error ? `<div class="form-error">${safe(auth.error)}</div>` : ""}
+          <button class="primary" type="submit">Guardar nueva clave</button>
+          <button class="ghost" type="button" data-action="logout">Cerrar sesión</button>
+        </form>
+      </section>
+    </main>`;
+}
+
 function shell(content) {
   return `
     <div class="shell">
       <aside class="sidebar">
         <img src="./logo-casa-diseno.png" class="brand-logo" alt="Casa Diseño Multiespacio" />
-        <button class="primary sidebar-new" data-action="new">＋ Nueva cotización</button>
+        ${
+          canCreateQuote()
+            ? `<button class="primary sidebar-new" data-action="new">＋ Nueva cotización</button>`
+            : ""
+        }
         <nav aria-label="Etapas del cotizador">
           ${steps
             .map(
               ([title, subtitle], index) => `
                 <button class="step-link ${state.view === "quote" && state.step === index ? "active" : ""}"
-                  data-action="step" data-step="${index}" ${index > state.step ? "disabled" : ""}>
+                  data-action="step" data-step="${index}">
                   <span>${index + 1}</span>
                   <b>${title}<small>${subtitle}</small></b>
                 </button>`,
             )
             .join("")}
         </nav>
-        <button class="step-link ${state.view === "projects" ? "active" : ""}" data-action="projects">
-          <span>⌂</span><b>Proyectos<small>Control y estados</small></b>
+        <button class="step-link ${state.view === "catalog" ? "active" : ""}" data-action="catalog">
+          <span>▦</span><b>Catálogo<small>Materiales y precios</small></b>
         </button>
-        <p class="sidebar-note">V1 · Cotización, venta y producción</p>
+        ${
+          auth.user
+            ? `<button class="step-link ${state.view === "projects" ? "active" : ""}" data-action="projects">
+                <span>⌂</span><b>Proyectos<small>Control y estados</small></b>
+              </button>`
+            : ""
+        }
+        ${
+          ["admin", "produccion"].includes(auth.user?.role)
+            ? `<button class="step-link ${state.view === "production" ? "active" : ""}" data-action="production-dashboard">
+                <span>▥</span><b>Producción<small>Agenda e indicadores</small></b>
+              </button>`
+            : ""
+        }
+        ${
+          ["admin", "comercial", "produccion"].includes(auth.user?.role)
+            ? `<button class="step-link ${state.view === "notifications" ? "active" : ""}" data-action="notifications">
+                <span>♢</span><b>Notificaciones<small><i class="notification-badge" ${unreadNotifications() ? "" : "hidden"}>${unreadNotifications()}</i> Alertas</small></b>
+              </button>
+              ${
+                auth.user?.role === "admin"
+                  ? `<button class="step-link ${state.view === "users" ? "active" : ""}" data-action="users">
+                      <span>♙</span><b>Usuarios<small>Perfiles y accesos</small></b>
+                    </button>`
+                  : ""
+              }`
+            : ""
+        }
+        <div class="sidebar-user">
+          <b>${safe(auth.user?.fullName || "Visitante")}</b>
+          <span>${auth.visitor ? "Catálogo y cotización sin descarga" : roleLabels[auth.user?.role] || ""}</span>
+          <button data-action="${auth.visitor ? "visitor-exit" : "logout"}">${auth.visitor ? "Volver al acceso" : "Cerrar sesión"}</button>
+        </div>
       </aside>
       <main>
         <header class="topbar">
           <div>
-            <p class="eyebrow">${state.view === "projects" ? "ADMINISTRACIÓN" : `PASO ${state.step + 1} DE 5`}</p>
-            <h1>${state.view === "projects" ? "Proyectos guardados" : steps[state.step][0]}</h1>
+            <p class="eyebrow">${
+              state.view === "projects"
+                ? "SEGUIMIENTO"
+                : state.view === "catalog"
+                  ? "CATÁLOGO GENERAL"
+                : state.view === "production"
+                  ? "CONTROL DE FÁBRICA"
+                : state.view === "notifications"
+                  ? "MONITOREO COMERCIAL"
+                : state.view === "users"
+                  ? "ADMINISTRACIÓN"
+                  : `PASO ${state.step + 1} DE 5`
+            }</p>
+            <h1>${
+              state.view === "projects"
+                ? "Proyectos"
+                : state.view === "catalog"
+                  ? "Materiales y colores"
+                : state.view === "production"
+                  ? "Agenda de producción"
+                : state.view === "notifications"
+                  ? "Notificaciones"
+                : state.view === "users"
+                  ? "Usuarios y perfiles"
+                  : steps[state.step][0]
+            }</h1>
           </div>
           ${
             state.view === "quote"
@@ -220,31 +614,77 @@ function shell(content) {
 }
 
 function projectStep() {
+  const isExistingProject = projectsCache.some(
+    (item) => item.id === state.projectId,
+  );
+  const availableStatusEntries = isExistingProject
+    ? statusEntriesForRole()
+    : [["cotizacion", statusLabels.cotizacion]];
+  const statusEditable =
+    auth.user?.role !== "cliente" &&
+    canEditCurrent() &&
+    availableStatusEntries.length > 1;
+  const commercialRequired = auth.user?.role === "cliente";
   return `
     <section class="hero-card">
       <div>
         <p class="eyebrow">NUEVA SOLICITUD</p>
         <h2>Identifica el trabajo antes de cotizar</h2>
-        <p>Estos datos son obligatorios y acompañarán la cotización, el plano y el control posterior.</p>
+        <p>${auth.visitor ? "Completa tus datos mínimos para que podamos responder la cotización." : "Identifica al cliente, dirección del proyecto y responsable comercial."}</p>
       </div>
       <div class="hero-mark">01</div>
     </section>
     <section class="card form-card">
-      <div class="section-title"><span>1</span><div><h3>Datos del proyecto</h3><p>La cotización comienza en estado Cotización.</p></div></div>
+      <div class="section-title"><span>1</span><div><h3>Datos del proyecto</h3><p>Flujo: Cotización, Facturación, Facturado y pagado, Producción, Despacho y Entregado.</p></div></div>
       <div class="form-grid">
-        <label>Nombre del proyecto <em>*</em>
+        <label>Nombre del proyecto
           <input data-project="projectName" value="${safe(state.project.projectName)}" placeholder="Ej. Cocina departamento Ñuñoa" />
         </label>
-        <label>Nombre del cliente <em>*</em>
-          <input data-project="clientName" value="${safe(state.project.clientName)}" placeholder="Nombre o razón social" />
-        </label>
-        <label>RUT <em>*</em>
-          <input data-project="rut" value="${safe(state.project.rut)}" placeholder="12.345.678-5" />
-          <small>Se valida módulo 11.</small>
+        ${
+          auth.visitor
+            ? `<label>Nombre <em>*</em><input data-contact="name" value="${safe(state.contact.name)}" autocomplete="name" /></label>
+              <label>Correo <em>*</em><input data-contact="email" type="email" value="${safe(state.contact.email)}" autocomplete="email" /></label>
+              <label>Teléfono <em>*</em><input data-contact="phone" type="tel" minlength="7" value="${safe(state.contact.phone)}" autocomplete="tel" /></label>
+              <label>Ciudad <em>*</em><input data-contact="city" value="${safe(state.contact.city)}" autocomplete="address-level2" /></label>`
+            : `<label>Nombre del cliente <em>*</em>
+                <input data-project="clientName" value="${safe(state.project.clientName)}" placeholder="Nombre o razón social" />
+              </label>
+              <label>RUT
+                <input data-project="rut" value="${safe(state.project.rut)}" placeholder="12.345.678-5" />
+                <small>Opcional; si se ingresa, se valida módulo 11.</small>
+              </label>`
+        }
+        <label>Dirección del proyecto
+          <input data-project="projectAddress" value="${safe(state.project.projectAddress)}" placeholder="Calle, número y comuna" />
         </label>
         <label>Estado
-          <div class="locked-field">● Cotización <span>Estado inicial</span></div>
+          <select data-project="status" ${statusEditable ? "" : "disabled"}>
+            ${availableStatusEntries
+              .map(
+                ([value, label]) =>
+                  `<option value="${value}" ${value === state.project.status ? "selected" : ""}>${label}</option>`,
+              )
+              .join("")}
+          </select>
         </label>
+        ${!auth.visitor ? `<label>Comercial responsable ${commercialRequired ? "<em>*</em>" : ""}
+          <select data-assigned-to ${commercialRequired ? "required" : ""} ${
+            ["comercial", "produccion"].includes(auth.user?.role)
+              ? "disabled"
+              : ""
+          }>
+            <option value="">Seleccionar comercial</option>
+            ${commercialsCache
+              .map(
+                (commercial) =>
+                  `<option value="${commercial.id}" ${
+                    commercial.id === state.assignedTo ? "selected" : ""
+                  }>${safe(commercial.fullName)}</option>`,
+              )
+              .join("")}
+          </select>
+          <small>El comercial recibirá la cotización en su panel.</small>
+        </label>` : ""}
       </div>
     </section>
     ${stepFooter(false, "Continuar a materiales")}
@@ -253,11 +693,27 @@ function projectStep() {
 
 function materialStep() {
   const products = materials.filter((item) => item.categoryId === state.categoryId);
+  const chosenMaterials = selectedMaterials();
   return `
     <section class="intro-row">
-      <div><p class="eyebrow">SELECCIÓN PROGRESIVA</p><h2>Primero categoría, después producto</h2></div>
-      <div class="selection-flow"><b class="${state.categoryId ? "done" : ""}">1 Categoría</b><span>→</span><b class="${state.materialId ? "done" : ""}">2 Producto</b></div>
+      <div><p class="eyebrow">SELECCIÓN PROGRESIVA</p><h2>Selecciona uno o más tableros</h2><p>Puedes cambiar de categoría y seguir incorporando productos al mismo proyecto.</p></div>
+      <div class="selection-flow"><b class="${state.categoryId ? "done" : ""}">1 Categoría</b><span>→</span><b class="${chosenMaterials.length ? "done" : ""}">${chosenMaterials.length} tablero(s)</b></div>
     </section>
+    ${
+      chosenMaterials.length
+        ? `<section class="selected-materials" aria-label="Tableros seleccionados">
+            ${chosenMaterials
+              .map(
+                (material) => `<article>
+                  <span class="sample" style="background:${material.texture}"><img class="material-image" src="${materialImageUrl(material)}" data-fallback="${safe(material.image)}" alt="" /></span>
+                  <div><small>${safe(material.sku)}</small><b>${safe(material.name)}</b></div>
+                  <button class="icon danger" data-action="remove-material" data-id="${material.id}" aria-label="Quitar ${safe(material.name)}">×</button>
+                </article>`,
+              )
+              .join("")}
+          </section>`
+        : ""
+    }
     <section class="card">
       <div class="section-title"><span>1</span><div><h3>Categoría del tablero</h3><p>Los listados se muestran de forma progresiva.</p></div></div>
       <div class="category-grid">
@@ -274,17 +730,31 @@ function materialStep() {
     ${
       state.categoryId
         ? `<section class="card reveal">
-            <div class="section-title"><span>2</span><div><h3>Producto específico</h3><p>${products.length} alternativas en esta categoría.</p></div></div>
+            <div class="section-title product-title"><span>2</span><div><h3>Producto específico</h3><p>${products.length} alternativas en esta categoría.</p></div>
+              <label class="search-field">Buscar producto
+                <input id="material-search" type="search" value="${safe(state.productSearch)}" placeholder="Código, nombre o marca" />
+              </label>
+            </div>
             <div class="product-grid">
               ${products
-                .map(
-                  (material) => `
-                  <button class="product ${material.id === state.materialId ? "selected" : ""}" data-material="${material.id}">
-                    <span class="sample" style="background:${material.texture}"></span>
-                    <span class="product-copy"><small>${material.brand} · ${material.sku}</small><b>${material.name}</b><em>${material.plateLength} × ${material.plateWidth} × ${material.thickness} mm</em><strong>${clp(material.netPrice)} neto</strong></span>
-                    <i>${material.id === state.materialId ? "✓" : "＋"}</i>
-                  </button>`,
-                )
+                .map((material) => {
+                  const isSelected = chosenMaterials.some(
+                    (item) => item.id === material.id,
+                  );
+                  return `
+                  <button class="product ${isSelected ? "selected" : ""}" data-material="${material.id}" data-search-text="${safe(`${material.sku} ${material.name} ${material.brand}`.toLowerCase())}">
+                    <span class="sample" style="background:${material.texture}">
+                      <img class="material-image" src="${materialImageUrl(material)}" data-fallback="${safe(material.image)}" alt="" loading="lazy" />
+                    </span>
+                    <span class="product-copy"><small>${safe(material.brand)} · ${safe(material.sku)}</small><b>${safe(material.name)}</b><em>${material.plateLength} × ${material.plateWidth} × ${material.thickness} mm</em><strong>${clp(material.netPrice)} neto</strong>
+                    ${
+                      auth.user?.role === "admin"
+                        ? `<span class="admin-prices">Mínimo ${clp(material.minPrice)} · Compra ${clp(material.purchasePrice)}</span>`
+                        : ""
+                    }</span>
+                    <i>${isSelected ? "✓" : "＋"}</i>
+                  </button>`;
+                })
                 .join("")}
             </div>
           </section>`
@@ -294,7 +764,96 @@ function materialStep() {
   `;
 }
 
+function catalogView() {
+  const edgeGroups = [...new Set(edgeBands.map((item) => item.group))];
+  const showingBoards = state.catalogKind !== "edges";
+  const products = showingBoards
+    ? materials.filter((item) => item.categoryId === state.categoryId)
+    : edgeBands.filter((item) => item.group === state.catalogEdgeGroup);
+  return shell(`
+    <section class="intro-row catalog-intro">
+      <div>
+        <p class="eyebrow">CONSULTA ANTES O DURANTE LA COTIZACIÓN</p>
+        <h2>Catálogo por categoría</h2>
+        <p>Revisa colores, formatos y precios netos disponibles sin perder el avance de tu cotización.</p>
+      </div>
+      ${
+        canCreateQuote()
+          ? `<button class="primary" data-action="return-quote">Volver a mi cotización</button>`
+          : ""
+      }
+    </section>
+    <div class="catalog-tabs" role="tablist">
+      <button class="${showingBoards ? "active" : ""}" data-action="catalog-kind" data-kind="boards">Tableros</button>
+      <button class="${showingBoards ? "" : "active"}" data-action="catalog-kind" data-kind="edges">Tapacantos</button>
+    </div>
+    <section class="card">
+      <div class="section-title"><span>1</span><div><h3>${showingBoards ? "Categoría del tablero" : "Tipo de tapacanto"}</h3><p>Selecciona una categoría para revisar sus productos.</p></div></div>
+      <div class="category-grid catalog-categories">
+        ${
+          showingBoards
+            ? categories
+                .map(
+                  (category) => `<button class="category ${category.id === state.categoryId ? "selected" : ""}" data-category="${category.id}">
+                    <strong>${category.icon}</strong><span>${safe(category.name)}</span><i>${materials.filter((item) => item.categoryId === category.id).length}</i>
+                  </button>`,
+                )
+                .join("")
+            : edgeGroups
+                .map(
+                  (group) => `<button class="category ${group === state.catalogEdgeGroup ? "selected" : ""}" data-action="catalog-edge-group" data-group="${safe(group)}">
+                    <strong>▰</strong><span>${safe(group)}</span><i>${edgeBands.filter((item) => item.group === group).length}</i>
+                  </button>`,
+                )
+                .join("")
+        }
+      </div>
+    </section>
+    ${
+      (showingBoards && state.categoryId) || (!showingBoards && state.catalogEdgeGroup)
+        ? `<section class="card reveal catalog-results">
+            <div class="section-title product-title"><span>2</span><div><h3>Colores y productos disponibles</h3><p>${products.length} alternativa(s) en esta categoría.</p></div>
+              <label class="search-field">Buscar
+                <input id="material-search" type="search" value="${safe(state.productSearch)}" placeholder="Código, color, nombre o marca" />
+              </label>
+            </div>
+            <div class="product-grid">
+              ${products
+                .map((item) => {
+                  const selected = showingBoards && state.materialIds.includes(item.id);
+                  const body = `<span class="sample" style="background:${item.texture || "#ece8df"}">
+                      <img class="material-image" src="${materialImageUrl(item)}" data-fallback="${safe(item.image || "")}" alt="" loading="lazy" />
+                    </span>
+                    <span class="product-copy"><small>${safe(item.brand || item.group)} · ${safe(item.sku)}</small><b>${safe(item.name)}</b>
+                    <em>${
+                      showingBoards
+                        ? `${item.plateLength} × ${item.plateWidth} × ${item.thickness} mm`
+                        : `${String(item.thickness).replace(".", ",")} mm · ${safe(item.material || "Tapacanto")}`
+                    }</em>
+                    <strong>${clp(item.price ?? item.netPrice)} neto${showingBoards ? "" : "/ml"}</strong>
+                    ${
+                      !showingBoards
+                        ? `<span class="catalog-service-price">Servicio enchape: ${clp(item.serviceRate)}/ml</span>`
+                        : auth.user?.role === "admin"
+                          ? `<span class="admin-prices">Mínimo ${clp(item.minPrice)} · Compra ${clp(item.purchasePrice)}</span>`
+                          : ""
+                    }</span>`;
+                  return showingBoards && canCreateQuote()
+                    ? `<button class="product catalog-product ${selected ? "selected" : ""}" data-catalog-material="${item.id}" data-search-text="${safe(`${item.sku} ${item.name} ${item.brand}`.toLowerCase())}">${body}<i>${selected ? "✓" : "＋"}</i></button>`
+                    : `<article class="product catalog-product" data-search-text="${safe(`${item.sku} ${item.name} ${item.brand || item.group}`.toLowerCase())}">${body}</article>`;
+                })
+                .join("")}
+            </div>
+          </section>`
+        : `<div class="empty-hint">Selecciona una categoría para visualizar colores y precios.</div>`
+    }
+  `);
+}
+
 function piecesStep() {
+  const material = selectedMaterial();
+  const chosenMaterials = selectedMaterials();
+  const limits = dimensionLimits(state.defaultGrain, material);
   return `
     <section class="intro-row">
       <div><p class="eyebrow">INGRESO DE PIEZAS</p><h2>Manual o mediante una planilla Excel</h2><p>Las medidas ingresadas son medidas terminadas.</p></div>
@@ -302,12 +861,24 @@ function piecesStep() {
     </section>
     <div class="two-columns">
       <section class="card">
-        <div class="section-title"><span>＋</span><div><h3>Agregar pieza</h3><p>Todos los campos marcados son obligatorios.</p></div></div>
+        <div class="section-title"><span>＋</span><div><h3>Agregar pieza</h3><p>El nombre es opcional; el código se asignará al generar la hoja de corte.</p></div></div>
         <form id="piece-form" class="piece-form">
-          <label>Código <em>*</em><input name="code" required placeholder="P-001" /></label>
-          <label>Nombre <em>*</em><input name="name" required placeholder="Costado izquierdo" /></label>
-          <label>Largo terminado (mm) <em>*</em><input name="length" type="number" min="1" required placeholder="720" /></label>
-          <label>Ancho terminado (mm) <em>*</em><input name="width" type="number" min="1" required placeholder="560" /></label>
+          <label>Código de producción
+            <div class="locked-field">Pendiente <span>Se genera al optimizar</span></div>
+          </label>
+          <label>Nombre del elemento <small>Opcional</small><input name="name" placeholder="Costado izquierdo" /></label>
+          <label class="piece-material-field">Tablero de esta pieza <em>*</em>
+            <select name="materialId" required>
+              ${chosenMaterials
+                .map(
+                  (item) =>
+                    `<option value="${item.id}" ${item.id === material?.id ? "selected" : ""}>${safe(item.sku)} · ${safe(item.name)} · ${item.thickness} mm</option>`,
+                )
+                .join("")}
+            </select>
+          </label>
+          <label>Largo terminado (mm) <em>*</em><input name="length" type="number" min="1" max="${limits.maxLength}" required placeholder="720" /></label>
+          <label>Ancho terminado (mm) <em>*</em><input name="width" type="number" min="1" max="${limits.maxWidth}" required placeholder="560" /></label>
           <label>Cantidad <em>*</em><input name="quantity" type="number" min="1" value="1" required /></label>
           <label>Notas<input name="notes" placeholder="Opcional" /></label>
           <div class="grain-field">
@@ -319,29 +890,29 @@ function piecesStep() {
                 )
                 .join("")}
             </div>
+            <small id="dimension-limit-note">${safe(limits.note)}</small>
           </div>
           <button class="primary" type="submit">Agregar pieza</button>
         </form>
       </section>
       <section class="card import-card">
-        <div class="section-title"><span>⇧</span><div><h3>Importar Excel</h3><p>Se revisan las filas antes de incorporarlas.</p></div></div>
+        <div class="section-title"><span>⇧</span><div><h3>Importar Excel</h3><p>Selecciona el tablero y los tapacantos por fila desde listas dinámicas.</p></div></div>
         <label class="dropzone">
-          <input type="file" id="excel-file" accept=".xlsx,.xls,.csv" />
-          <strong>Seleccionar archivo</strong>
-          <span>Excel o CSV · máximo recomendado 1.000 filas</span>
+          <input type="file" id="excel-file" accept=".xlsx" />
+          <strong>Seleccionar e importar archivo</strong>
+          <span>Las filas válidas se incorporan automáticamente · máximo recomendado 1.000</span>
         </label>
-        <button class="text-button" data-action="template">↓ Descargar plantilla Excel</button>
+        <a class="text-button" href="/Plantilla_Piezas_Casa_Diseno.xlsx" download="Plantilla_Piezas_Casa_Diseno.xlsx">↓ Descargar plantilla Excel</a>
         ${
           state.importPreview
             ? `<div class="import-result ${state.importPreview.errors.length ? "warning" : ""}">
-                <b>${state.importPreview.rows.length} filas válidas</b>
+                <b>${safe(state.importPreview.fileName || "Archivo seleccionado")} · ${state.importPreview.importedCount || 0} filas incorporadas</b>
                 <span>${state.importPreview.errors.length} observaciones</span>
                 ${
                   state.importPreview.errors.length
                     ? `<ul>${state.importPreview.errors.slice(0, 4).map((error) => `<li>${safe(error)}</li>`).join("")}</ul>`
                     : ""
                 }
-                <button class="primary small" data-action="confirm-import" ${state.importPreview.rows.length ? "" : "disabled"}>Incorporar filas válidas</button>
               </div>`
             : ""
         }
@@ -359,11 +930,53 @@ function piecesTable() {
   return `<section class="card table-card">
     <div class="section-title"><span>▦</span><div><h3>Listado de piezas</h3><p>${state.pieces.length} líneas ingresadas.</p></div></div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Código / pieza</th><th>Terminada</th><th>Cant.</th><th>Veta</th><th></th></tr></thead>
-      <tbody>${state.pieces
-        .map(
-          (piece) => `<tr><td><b>${safe(piece.code)}</b><span>${safe(piece.name)}</span></td><td>${piece.length} × ${piece.width} mm</td><td>${piece.quantity}</td><td><i class="mini-grain">${grainIcon(piece.grain)}</i>${grainLabels[piece.grain]}</td><td><button class="icon danger" data-action="remove-piece" data-id="${piece.id}" aria-label="Eliminar">×</button></td></tr>`,
-        )
+      <thead><tr><th>Código · elemento</th><th>Tablero</th><th>Terminada</th><th>Cant.</th><th>Veta</th><th></th></tr></thead>
+      <tbody>${selectedMaterials()
+        .flatMap((groupMaterial) => {
+          const groupPieces = state.pieces.filter(
+            (piece) => piece.materialId === groupMaterial.id,
+          );
+          if (!groupPieces.length) return [];
+          return [
+            `<tr class="material-group-row"><td colspan="6"><b>${safe(
+              groupMaterial.sku,
+            )} · ${safe(groupMaterial.name)}</b><span>${
+              groupPieces.length
+            } línea(s)</span></td></tr>`,
+            ...groupPieces.map((piece) => {
+          const material = selectedMaterial(piece.materialId);
+          const limits = dimensionLimits(piece.grain, material);
+          const editable = canEditCurrent();
+          return `<tr>
+            <td><b>${safe(piece.code || "Pendiente")}</b><span>${safe(
+              piece.name || "Sin nombre",
+            )}</span></td>
+            <td><b>${safe(material?.sku || "Sin asignar")}</b><span>${safe(material?.name || "")}</span></td>
+            <td>${
+              editable
+                ? `<div class="inline-dimensions">
+                    <label>Largo<input type="number" min="1" max="${limits.maxLength}" step="1" value="${piece.length}" data-piece-field="length" data-id="${piece.id}" aria-label="Largo de ${safe(piece.code)}" /></label>
+                    <b>×</b>
+                    <label>Ancho<input type="number" min="1" max="${limits.maxWidth}" step="1" value="${piece.width}" data-piece-field="width" data-id="${piece.id}" aria-label="Ancho de ${safe(piece.code)}" /></label>
+                    <small>mm</small>
+                  </div>`
+                : `${piece.length} × ${piece.width} mm`
+            }</td>
+            <td>${
+              editable
+                ? `<input class="inline-quantity" type="number" min="1" step="1" value="${piece.quantity}" data-piece-field="quantity" data-id="${piece.id}" aria-label="Cantidad de ${safe(piece.code)}" />`
+                : piece.quantity
+            }</td>
+            <td><i class="mini-grain">${grainIcon(piece.grain)}</i>${grainLabels[piece.grain]}</td>
+            <td>${
+              editable
+                ? `<button class="icon danger" data-action="remove-piece" data-id="${piece.id}" aria-label="Eliminar">×</button>`
+                : ""
+            }</td>
+          </tr>`;
+            }),
+          ];
+        })
         .join("")}</tbody>
     </table></div>
   </section>`;
@@ -374,7 +987,7 @@ function edgeStep() {
   const suggested = edgeBands.find((item) => item.id === material?.suggestedEdgeId);
   return `
     <section class="intro-row">
-      <div><p class="eyebrow">TERMINACIÓN</p><h2>Tapacantos agrupados por tipo y espesor</h2><p>El espesor seleccionado se descuenta automáticamente de la medida de corte.</p></div>
+      <div><p class="eyebrow">TERMINACIÓN</p><h2>Tapacantos por pieza y tablero</h2><p>El espesor seleccionado se descuenta automáticamente de la medida de corte.</p></div>
     </section>
     <section class="card edge-toolbar">
       <div><small>SUGERIDO PARA ${safe(material?.name)}</small><b><i style="background:${suggested?.color}"></i>${suggested?.group} · ${suggested?.name}</b></div>
@@ -386,16 +999,38 @@ function edgeStep() {
       ${state.pieces
         .map((piece) => {
           const cut = cutDimensions(piece, edgeBands);
+          const pieceMaterial = selectedMaterial(piece.materialId);
           return `<article class="card edge-piece">
             <div class="edge-piece-head">
-              <div><small>${safe(piece.code)}</small><h3>${safe(piece.name)}</h3><p>Terminada: ${piece.length} × ${piece.width} mm · Cantidad: ${piece.quantity}</p></div>
+              <div><small>${safe(piece.code)} · ${safe(pieceMaterial?.sku || "Sin tablero")}</small><h3>${safe(piece.name || "Pieza sin nombre")}</h3><p>${safe(pieceMaterial?.name || "")} · Terminada: ${piece.length} × ${piece.width} mm · Cantidad: ${piece.quantity}</p></div>
               <div class="cut-size"><span>MEDIDA DE CORTE</span><b>${cut.cutLength} × ${cut.cutWidth} mm</b></div>
             </div>
-            <div class="edge-sides">
+            <div class="edge-diagram" aria-label="Tapacantos por posición">
+              <div class="edge-piece-shape">
+                <span>${piece.length} × ${piece.width} mm</span>
+                <small>L1 superior · L2 inferior · A1 izquierdo · A2 derecho</small>
+              </div>
               ${sides
-                .map(
-                  ([side, label]) => `<label><span>${label}</span><select data-piece-edge="${piece.id}" data-side="${side}">${edgeOptions(piece.edges[side])}</select></label>`,
-                )
+                .map(([side, label]) => {
+                  const edge = edgeBands.find(
+                    (item) => item.id === piece.edges?.[side],
+                  );
+                  return `<label class="edge-control edge-${side}">
+                    <span>${label}</span>
+                    <span class="edge-selector-row">
+                      ${
+                        edge
+                          ? `<img class="material-image edge-product-image" src="${materialImageUrl(
+                              edge,
+                            )}" alt="" />`
+                          : `<i class="edge-empty-swatch" aria-hidden="true"></i>`
+                      }
+                      <select data-piece-edge="${piece.id}" data-side="${side}">${edgeOptions(
+                        piece.edges[side],
+                      )}</select>
+                    </span>
+                  </label>`;
+                })
                 .join("")}
             </div>
           </article>`;
@@ -409,27 +1044,173 @@ function edgeStep() {
 function summaryRows(summary) {
   return `
     <div class="summary-row"><span>Tableros <small>${summary.boardCount} placa(s)</small></span><b>${clp(summary.boardSubtotal)}</b></div>
+    ${
+      summary.boardDiscount
+        ? `<div class="summary-row discount"><span>Descuento tableros <small>${summary.boardDiscount} %</small></span><b>− ${clp(summary.boardDiscountAmount)}</b></div>`
+        : ""
+    }
     <div class="summary-row"><span>Tapacantos <small>${summary.edgeMeters.toFixed(2)} m</small></span><b>${clp(summary.edgeSubtotal)}</b></div>
-    <div class="summary-row"><span>Servicios de corte <small>${summary.cutCount} cortes</small></span><b>${clp(summary.cuttingSubtotal)}</b></div>
-    <div class="summary-row"><span>Servicios de tapacanto</span><b>${clp(summary.bandingSubtotal)}</b></div>
+    ${
+      summary.edgeDiscount
+        ? `<div class="summary-row discount"><span>Descuento tapacantos <small>${summary.edgeDiscount} %</small></span><b>− ${clp(summary.edgeDiscountAmount)}</b></div>`
+        : ""
+    }
+    <div class="summary-row"><span>Servicio de corte <small>${summary.boardCount} tablero(s) · ${summary.cutCount} cortes estimados</small></span><b>${clp(summary.cuttingSubtotal)}</b></div>
+    <div class="summary-row"><span>Servicio de tapacanto <small>Tarifa según espesor</small></span><b>${clp(summary.bandingSubtotal)}</b></div>
+    ${
+      summary.servicesDiscount
+        ? `<div class="summary-row discount"><span>Descuento servicios <small>${summary.servicesDiscount} %</small></span><b>− ${clp(summary.servicesDiscountAmount)}</b></div>`
+        : ""
+    }
     <div class="summary-row net"><span>Neto</span><b>${clp(summary.net)}</b></div>
     <div class="summary-row"><span>IVA 19 %</span><b>${clp(summary.vat)}</b></div>
     <div class="summary-row total"><span>Total</span><b>${clp(summary.total)}</b></div>
   `;
 }
 
+function millimeters(value) {
+  return Number(value || 0).toLocaleString("es-CL", {
+    minimumFractionDigits: Number.isInteger(Number(value)) ? 0 : 1,
+    maximumFractionDigits: 2,
+  });
+}
+
+function optimizedPieceList() {
+  return summarizeOptimizedPieces(
+    latestResult?.plates || [],
+    state.pieces,
+    edgeBands,
+  );
+}
+
+function optimizedPiecesTable() {
+  const rows = optimizedPieceList();
+  return `<section class="card optimized-list-card">
+    <div class="section-title">
+      <span>≡</span>
+      <div>
+        <h3>Listado completo de piezas optimizadas</h3>
+        <p>${rows.length} línea(s) · ${rows.reduce((sum, row) => sum + row.optimizedQuantity, 0)} pieza(s) ubicadas.</p>
+      </div>
+    </div>
+    <div class="table-wrap"><table class="result-piece-table">
+      <thead><tr><th>Código · elemento</th><th>Tablero</th><th>Terminada</th><th>Corte</th><th>Solic.</th><th>Optim.</th><th>Placa(s)</th></tr></thead>
+      <tbody>${selectedMaterials()
+        .flatMap((groupMaterial) => {
+          const groupRows = rows.filter(
+            (row) => row.materialId === groupMaterial.id,
+          );
+          if (!groupRows.length) return [];
+          return [
+            `<tr class="material-group-row"><td colspan="7"><b>${safe(
+              groupMaterial.sku,
+            )} · ${safe(groupMaterial.name)}</b><span>${
+              groupRows.length
+            } línea(s) optimizada(s)</span></td></tr>`,
+            ...groupRows.map((row) => {
+          const material = materials.find((item) => item.id === row.materialId);
+          const incomplete = row.optimizedQuantity !== row.requestedQuantity;
+          return `<tr class="${incomplete ? "row-warning" : ""}">
+            <td><b>${safe(row.code)}</b><span>${safe(row.name || "Sin nombre")}</span></td>
+            <td><b>${safe(material?.sku || "Sin asignar")}</b><span>${safe(material?.name || "")}</span></td>
+            <td>${millimeters(row.finishedLength)} × ${millimeters(row.finishedWidth)} mm</td>
+            <td>${millimeters(row.cutLength)} × ${millimeters(row.cutWidth)} mm</td>
+            <td>${row.requestedQuantity}</td>
+            <td><b>${row.optimizedQuantity}</b>${incomplete ? `<span>Revisar</span>` : ""}</td>
+            <td><span class="plate-references">${safe(row.plates.join(" · ") || "Sin ubicación")}</span></td>
+          </tr>`;
+            }),
+          ];
+        })
+        .join("")}</tbody>
+    </table></div>
+  </section>`;
+}
+
+function platePiecesTable(plate) {
+  const rows = summarizePlatePieces(plate);
+  const leftovers = summarizePlateLeftovers(plate);
+  return `<section class="plate-piece-list">
+    <div>
+      <b>Piezas generadas en esta placa</b>
+      <span>${plate.pieces.length} pieza(s) · ${rows.length} línea(s)</span>
+    </div>
+    <div class="table-wrap"><table class="result-piece-table compact">
+      <thead><tr><th>Código · elemento</th><th>Terminada</th><th>Corte</th><th>Cant.</th><th>Veta</th></tr></thead>
+      <tbody>${rows
+        .map(
+          (row) => `<tr>
+            <td><b>${safe(row.code)}</b><span>${safe(row.name || "Sin nombre")}</span></td>
+            <td>${millimeters(row.finishedLength)} × ${millimeters(row.finishedWidth)} mm</td>
+            <td>${millimeters(row.cutLength)} × ${millimeters(row.cutWidth)} mm</td>
+            <td><b>${row.quantity}</b></td>
+            <td>${safe(grainLabels[row.grain] || row.grain)}</td>
+          </tr>`,
+        )
+        .join("")}</tbody>
+    </table></div>
+    <div class="leftover-list-title">
+      <b>Retazos identificados</b>
+      <span>${leftovers.length} retazo(s) reutilizable(s)</span>
+    </div>
+    ${
+      leftovers.length
+        ? `<div class="table-wrap"><table class="result-piece-table compact leftover-table">
+            <thead><tr><th>Código de retazo</th><th>Medidas</th><th>Área aproximada</th></tr></thead>
+            <tbody>${leftovers
+              .map(
+                (leftover) => `<tr>
+                  <td><b>${safe(leftover.code)}</b></td>
+                  <td>${millimeters(leftover.width)} × ${millimeters(leftover.height)} mm</td>
+                  <td>${leftover.area.toLocaleString("es-CL", {
+                    maximumFractionDigits: 2,
+                  })} m²</td>
+                </tr>`,
+              )
+              .join("")}</tbody>
+          </table></div>`
+        : `<small class="muted-note">No se generaron retazos reutilizables de al menos 50 × 50 mm.</small>`
+    }
+  </section>`;
+}
+
 function optimizeStep() {
-  const material = selectedMaterial();
-  latestResult = optimize(material, state.pieces, edgeBands, state.settings);
+  assignPieceCodes(state.pieces);
+  latestResult = optimizeProject(
+    selectedMaterials(),
+    state.pieces,
+    edgeBands,
+    state.settings,
+  );
   const summary = latestResult.summary;
   return `
     <section class="intro-row">
-      <div><p class="eyebrow">RESULTADO</p><h2>Plano de corte longitudinal</h2><p>Los cortes dorados recorren el ancho completo de la placa y se ejecutan primero.</p></div>
+      <div><p class="eyebrow">RESULTADO</p><h2>Planos agrupados por tablero</h2><p>Cada material se optimiza por separado y genera sus propias hojas de corte.</p></div>
       <div class="actions">
-        <button class="secondary" data-action="pdf">↓ Descargar PDF</button>
-        <button class="primary" data-action="save">Guardar proyecto</button>
+        ${
+          auth.visitor
+            ? ""
+            : `<button class="secondary" data-action="pdf">↓ Descargar PDF</button>`
+        }
+        ${
+          ["admin", "produccion"].includes(auth.user?.role)
+            ? `<button class="secondary" data-action="labels-pdf">↓ Etiquetas 50 mm</button>`
+            : ""
+        }
+        ${
+          canEditCurrent()
+            ? `<button class="primary" data-action="save">${auth.visitor ? "Enviar cotización" : "Guardar proyecto"}</button>`
+            : ""
+        }
       </div>
     </section>
+    ${
+      auth.visitor
+        ? state.visitorSubmitted
+          ? `<div class="alert success"><b>Cotización enviada:</b> ${safe(projectCode(state.visitorQuoteId))}. Administración recibió el aviso y se comunicará contigo.</div>`
+          : `<div class="alert"><b>Modo visitante:</b> puedes revisar precios y enviar la cotización, pero la descarga PDF está disponible solo para Clientes registrados.</div>`
+        : ""
+    }
     <div class="metrics">
       <div><span>PLACAS</span><b>${summary.boardCount}</b></div>
       <div><span>APROVECHAMIENTO</span><b>${(100 - summary.waste).toFixed(1)} %</b></div>
@@ -437,29 +1218,77 @@ function optimizeStep() {
       <div><span>SIERRA</span><b>${state.settings.kerf} mm</b></div>
     </div>
     ${
+      !canEditCurrent()
+        ? `<div class="alert"><b>Pedido de solo lectura:</b> ${
+            auth.user?.role === "comercial"
+              ? "ya fue enviado a Producción y no admite cambios comerciales."
+              : "puedes revisar planos y descargar documentos sin alterar el pedido."
+          }</div>`
+        : ""
+    }
+    ${
       latestResult.warnings.length
         ? `<div class="alert"><b>Revisar piezas:</b> ${latestResult.warnings.map(safe).join(" · ")}</div>`
         : ""
     }
+    ${optimizedPiecesTable()}
     <div class="result-layout">
       <section class="plans">
         ${latestResult.plates
           .map(
             (plate) => `<article class="card plan-card">
-              <header><div><small>HOJA DE CORTE</small><h3>Placa ${plate.index}</h3></div><b>${plate.utilization.toFixed(1)} % utilizado</b></header>
+              <header><div><small>${safe(plate.material.sku)} · ${safe(plate.material.name)}</small><h3>Placa ${plate.materialPlateIndex} de este tablero</h3></div><b>${plate.utilization.toFixed(1)} % utilizado</b></header>
               <div class="canvas-wrap"><canvas id="plan-${plate.index}"></canvas></div>
+              ${platePiecesTable(plate)}
             </article>`,
           )
           .join("")}
       </section>
       <aside class="quote-side">
-        <section class="card summary-card"><p class="eyebrow">RESUMEN ECONÓMICO</p><h3>Subtotales</h3>${summaryRows(summary)}</section>
+        <section class="card summary-card"><p class="eyebrow">RESUMEN ECONÓMICO</p><h3>Subtotales</h3>
+          <div class="material-summary-list">
+            ${latestResult.materialSummaries
+              .map(
+                (item) => `<div><span><b>${safe(item.sku)}</b><small>${safe(
+                  item.name,
+                )} · ${item.boardCount} placa(s) · corte ${clp(
+                  item.cutRatePerBoard,
+                )}/placa</small></span><strong>${clp(
+                  item.boardSubtotal + item.cuttingSubtotal,
+                )}</strong></div>`,
+              )
+              .join("")}
+          </div>
+          ${summaryRows(summary)}
+        </section>
         <section class="card settings-card">
           <p class="eyebrow">PARÁMETROS</p>
           <label>Sierra (mm)<input type="number" min="0" step="0.1" data-setting="kerf" value="${state.settings.kerf}" /></label>
-          <label>Valor por corte<input type="number" min="0" data-setting="cutRate" value="${state.settings.cutRate}" /></label>
-          <label>Servicio tapacanto / m<input type="number" min="0" data-setting="bandingRate" value="${state.settings.bandingRate}" /></label>
-          <small>Los valores son netos y editables.</small>
+          <label>Modo de optimización<select data-setting-text="optimizationMode">
+            <option value="longitudinal" ${state.settings.optimizationMode === "longitudinal" ? "selected" : ""}>Priorizar primer corte longitudinal</option>
+            <option value="free" ${state.settings.optimizationMode === "free" ? "selected" : ""}>Sin priorizar</option>
+          </select></label>
+          <div class="rate-table">
+            <b>Corte automático por tablero</b>
+            <span>Melamina 15/18 mm <strong>${clp(
+              state.settings.melamineCutRate,
+            )}</strong></span>
+            <span>EGR y otros <strong>${clp(
+              state.settings.specialCutRate,
+            )}</strong></span>
+          </div>
+          <div class="rate-table">
+            <b>Servicio tapacanto / ml</b>
+            <span>0,4 mm <strong>${clp(500)}</strong></span>
+            <span>1,0 mm <strong>${clp(600)}</strong></span>
+            <span>1,5 mm <strong>${clp(700)}</strong></span>
+            <span>2,0 mm <strong>${clp(850)}</strong></span>
+          </div>
+          <p class="eyebrow settings-subtitle">DESCUENTOS</p>
+          <label>Tableros (%)<input type="number" min="0" max="100" step="0.1" data-setting="boardDiscount" value="${state.settings.boardDiscount}" /></label>
+          <label>Tapacantos (%)<input type="number" min="0" max="100" step="0.1" data-setting="edgeDiscount" value="${state.settings.edgeDiscount}" /></label>
+          <label>Servicios (%)<input type="number" min="0" max="100" step="0.1" data-setting="servicesDiscount" value="${state.settings.servicesDiscount}" /></label>
+          <small>Precios y servicios expresados en valores netos.</small>
         </section>
       </aside>
     </div>
@@ -468,30 +1297,513 @@ function optimizeStep() {
 }
 
 function projectsView() {
-  const projects = getSavedProjects().sort(
+  const projects = [...projectsCache].sort(
     (a, b) => new Date(b.updatedAt) - new Date(a.updatedAt),
   );
   if (!projects.length) {
-    return shell(`<section class="card empty-state large"><span>⌂</span><h2>No hay proyectos guardados</h2><p>Completa una cotización y presiona “Guardar proyecto”.</p><button class="primary" data-action="new">Crear cotización</button></section>`);
+    return shell(`<section class="card empty-state large"><span>⌂</span><h2>No hay proyectos disponibles</h2><p>Los proyectos visibles dependen del perfil y del estado de cada orden.</p>${
+      canCreateQuote()
+        ? `<button class="primary" data-action="new">Crear cotización</button>`
+        : ""
+    }</section>`);
   }
   return shell(`
-    <section class="intro-row"><div><p class="eyebrow">SEGUIMIENTO</p><h2>Cotización → Venta → Producción</h2><p>Cada proyecto conserva piezas, material, tapacantos y último cálculo.</p></div><button class="primary" data-action="new">＋ Nueva cotización</button></section>
+    <section class="intro-row"><div><p class="eyebrow">SEGUIMIENTO</p><h2>Cotización → Facturación → Pagado → Producción → Despacho → Entregado</h2><p>Cada perfil ve y modifica únicamente los proyectos que le corresponden.</p></div>${
+      canCreateQuote()
+        ? `<button class="primary" data-action="new">＋ Nueva cotización</button>`
+        : ""
+    }</section>
     <section class="project-grid">
       ${projects
         .map(
           (item) => `<article class="card project-card">
             <header><span class="status-dot ${item.project.status}"></span><small>${statusLabels[item.project.status]}</small><time>${new Date(item.updatedAt).toLocaleDateString("es-CL")}</time></header>
-            <h3>${safe(item.project.projectName)}</h3>
-            <p>${safe(item.project.clientName)} · ${safe(item.project.rut)}</p>
+            <h3>${safe(item.project.projectName || "Proyecto sin nombre")}</h3>
+            <p>${safe(item.project.clientName)}${
+              item.project.rut ? ` · ${safe(item.project.rut)}` : ""
+            }<br><small>Código: ${safe(projectCode(item.id))}${
+              item.submissionSource === "visitante" ? " · Origen: Visitante" : ""
+            }${
+              item.assignedName
+                ? ` · Comercial: ${safe(item.assignedName)}`
+                : ""
+            }</small></p>
             <div><span>Total</span><b>${clp(item.summary?.total)}</b></div>
-            <label>Estado<select data-project-status="${item.id}">
-              ${Object.entries(statusLabels).map(([value, label]) => `<option value="${value}" ${value === item.project.status ? "selected" : ""}>${label}</option>`).join("")}
-            </select></label>
+            ${
+              statusEntriesForRole(
+                auth.user?.role,
+                item.project.status,
+              ).length > 1
+                ? `<label>Estado<select data-project-status="${item.id}">
+                    ${statusEntriesForRole(
+                      auth.user?.role,
+                      item.project.status,
+                    )
+                      .map(
+                        ([value, label]) =>
+                          `<option value="${value}" ${
+                            value === item.project.status ? "selected" : ""
+                          }>${label}</option>`,
+                      )
+                      .join("")}
+                  </select></label>`
+                : ""
+            }
             <button class="secondary" data-action="open-project" data-id="${item.id}">Abrir proyecto</button>
           </article>`,
         )
         .join("")}
     </section>`);
+}
+
+function localIsoDate(date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function dateInputValue(value) {
+  if (!value) return "";
+  return String(value).slice(0, 10);
+}
+
+function displayScheduleDate(value) {
+  const date = dateInputValue(value);
+  if (!date) return "Sin fecha";
+  const [year, month, day] = date.split("-");
+  return `${day}-${month}-${year}`;
+}
+
+function productionPeriodRange(period) {
+  const today = new Date();
+  today.setHours(12, 0, 0, 0);
+  if (period === "day") {
+    const date = localIsoDate(today);
+    return { start: date, end: date, label: "Hoy" };
+  }
+  if (period === "month") {
+    const start = new Date(today.getFullYear(), today.getMonth(), 1, 12);
+    const end = new Date(today.getFullYear(), today.getMonth() + 1, 0, 12);
+    return {
+      start: localIsoDate(start),
+      end: localIsoDate(end),
+      label: start.toLocaleDateString("es-CL", {
+        month: "long",
+        year: "numeric",
+      }),
+    };
+  }
+  const monday = new Date(today);
+  const weekday = (today.getDay() + 6) % 7;
+  monday.setDate(today.getDate() - weekday);
+  const sunday = new Date(monday);
+  sunday.setDate(monday.getDate() + 6);
+  return {
+    start: localIsoDate(monday),
+    end: localIsoDate(sunday),
+    label: `${displayScheduleDate(localIsoDate(monday))} al ${displayScheduleDate(
+      localIsoDate(sunday),
+    )}`,
+  };
+}
+
+function productionDashboardView() {
+  const period = state.productionPeriod || "week";
+  const range = productionPeriodRange(period);
+  const pipelineStatuses = [
+    "cotizacion",
+    "facturacion",
+    "facturado_pagado",
+    "produccion",
+    "despacho",
+    "entregado",
+  ];
+  const pipeline = projectsCache
+    .filter((item) => pipelineStatuses.includes(item.project.status))
+    .sort((a, b) =>
+      `${dateInputValue(a.executionDate) || "9999"}${a.project.clientName}`.localeCompare(
+        `${dateInputValue(b.executionDate) || "9999"}${b.project.clientName}`,
+        "es",
+      ),
+    );
+  const reportProjects = pipeline.filter((item) => {
+    const date = dateInputValue(item.executionDate);
+    return date && date >= range.start && date <= range.end;
+  });
+  const completed = reportProjects.filter(
+    (item) => item.project.status === "entregado",
+  );
+  const completedBoards = completed.reduce(
+    (sum, item) => sum + Number(item.summary?.boardCount || 0),
+    0,
+  );
+  const completedEdgeMeters = completed.reduce(
+    (sum, item) => sum + Number(item.summary?.edgeMeters || 0),
+    0,
+  );
+  const deliveries = pipeline.filter((item) => {
+    const date = dateInputValue(item.deliveryDate);
+    return date && date >= range.start && date <= range.end;
+  }).length;
+  const unscheduled = pipeline.filter(
+    (item) => !item.executionDate || !item.deliveryDate,
+  ).length;
+  const statusColumns = [
+    ["cotizacion", "Cotización", "Oportunidades y solicitudes recibidas"],
+    ["facturacion", "Facturación", "Pedidos en proceso de facturación"],
+    ["facturado_pagado", "Facturado y pagado", "Órdenes liberadas a fábrica"],
+    ["produccion", "Producción", "Órdenes actualmente en fábrica"],
+    ["despacho", "Despacho", "Pedidos terminados y listos"],
+    ["entregado", "Entregado", "Registro histórico de entregas"],
+  ];
+  return shell(`
+    <section class="intro-row production-intro">
+      <div>
+        <p class="eyebrow">CRM DE PRODUCCIÓN</p>
+        <h2>Agenda, carga y cumplimiento</h2>
+        <p>Visualiza el proceso completo. Administración agenda cualquier proyecto y Producción interviene desde Facturado y pagado.</p>
+      </div>
+      <div class="period-switch" aria-label="Período del reporte">
+        ${[
+          ["day", "Diario"],
+          ["week", "Semanal"],
+          ["month", "Mensual"],
+        ]
+          .map(
+            ([value, label]) =>
+              `<button class="${period === value ? "active" : ""}" data-action="production-period" data-period="${value}">${label}</button>`,
+          )
+          .join("")}
+      </div>
+    </section>
+    <section class="production-metrics">
+      <article><span>PERÍODO</span><b>${safe(range.label)}</b><small>${reportProjects.length} orden(es) programada(s)</small></article>
+      <article><span>TABLEROS ENTREGADOS</span><b>${completedBoards.toLocaleString("es-CL")}</b><small>Proyectos con estado Entregado</small></article>
+      <article><span>ML ENCHAPADOS</span><b>${completedEdgeMeters.toLocaleString("es-CL", {
+        maximumFractionDigits: 1,
+      })}</b><small>Proyectos con estado Entregado</small></article>
+      <article><span>ENTREGAS DEL PERÍODO</span><b>${deliveries}</b><small>Según fecha comprometida</small></article>
+      <article class="${unscheduled ? "attention" : ""}"><span>SIN AGENDA COMPLETA</span><b>${unscheduled}</b><small>Requieren ejecución y entrega</small></article>
+    </section>
+    <section class="crm-board">
+      ${statusColumns
+        .map(([status, title, subtitle]) => {
+          const items = pipeline.filter((item) => item.project.status === status);
+          return `<div class="crm-column status-${status}">
+            <header><div><span class="status-dot ${status}"></span><b>${title}</b></div><strong>${items.length}</strong><small>${subtitle}</small></header>
+            <div class="crm-stack">
+              ${
+                items.length
+                  ? items
+                      .map((item) => {
+                        const transitionEntries = statusEntriesForRole(
+                          auth.user?.role,
+                          item.project.status,
+                        );
+                        const canMoveStatus = transitionEntries.length > 1;
+                        const canSchedule =
+                          auth.user?.role === "admin" ||
+                          (auth.user?.role === "produccion" &&
+                            [
+                              "facturado_pagado",
+                              "produccion",
+                              "despacho",
+                              "entregado",
+                            ].includes(status));
+                        return `<article class="crm-card">
+                          <div class="crm-card-title">
+                            <div><small>${safe(projectCode(item.id))}</small><h3>${safe(
+                              item.project.clientName,
+                            )}</h3></div>
+                            <span>${Number(item.summary?.boardCount || 0)} tab. · ${Number(
+                              item.summary?.edgeMeters || 0,
+                            ).toLocaleString("es-CL", {
+                              maximumFractionDigits: 1,
+                            })} ml</span>
+                          </div>
+                          <p>${safe(item.project.projectName || "Proyecto sin nombre")}${
+                            item.assignedName
+                              ? ` · ${safe(item.assignedName)}`
+                              : ""
+                          }${item.submissionSource === "visitante" ? " · Visitante web" : ""}</p>
+                          ${canSchedule ? `<form class="schedule-form" data-project-id="${item.id}">
+                            <label>Ejecución<input type="date" name="executionDate" value="${safe(
+                              dateInputValue(item.executionDate),
+                            )}" /></label>
+                            <label>Entrega<input type="date" name="deliveryDate" value="${safe(
+                              dateInputValue(item.deliveryDate),
+                            )}" /></label>
+                            <button class="secondary small" type="submit">Guardar agenda</button>
+                          </form>` : `<div class="crm-readonly-dates"><span>Ejecución: ${displayScheduleDate(item.executionDate)}</span><span>Entrega: ${displayScheduleDate(item.deliveryDate)}</span></div>`}
+                          ${
+                            canMoveStatus
+                              ? `<label class="crm-status-control">Cambiar etapa<select data-project-status="${item.id}">
+                                  ${transitionEntries
+                                    .map(
+                                      ([value, label]) =>
+                                        `<option value="${value}" ${
+                                          value === item.project.status
+                                            ? "selected"
+                                            : ""
+                                        }>${label}</option>`,
+                                    )
+                                    .join("")}
+                                </select></label>`
+                              : ""
+                          }
+                          <button class="ghost small" data-action="open-project" data-id="${item.id}">Abrir orden</button>
+                        </article>`;
+                      })
+                      .join("")
+                  : `<div class="crm-empty">No hay proyectos en esta etapa.</div>`
+              }
+            </div>
+          </div>`;
+        })
+        .join("")}
+    </section>
+    <section class="card production-report">
+      <div class="section-title"><span>▤</span><div><h3>Reporte ${safe(
+        period === "day" ? "diario" : period === "month" ? "mensual" : "semanal",
+      )}</h3><p>${safe(range.label)} · carga programada y cumplimiento por orden.</p></div></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Ejecución</th><th>Entrega</th><th>Proyecto</th><th>Estado</th><th>Tableros</th><th>ML tapacanto</th></tr></thead>
+        <tbody>${
+          reportProjects.length
+            ? reportProjects
+                .map(
+                  (item) => `<tr>
+                    <td>${displayScheduleDate(item.executionDate)}</td>
+                    <td>${displayScheduleDate(item.deliveryDate)}</td>
+                    <td><b>${safe(item.project.clientName)}</b><span>${safe(
+                      item.project.projectName || projectCode(item.id),
+                    )}</span></td>
+                    <td>${safe(statusLabels[item.project.status])}</td>
+                    <td>${Number(item.summary?.boardCount || 0).toLocaleString(
+                      "es-CL",
+                    )}</td>
+                    <td>${Number(item.summary?.edgeMeters || 0).toLocaleString(
+                      "es-CL",
+                      { maximumFractionDigits: 1 },
+                    )}</td>
+                  </tr>`,
+                )
+                .join("")
+            : `<tr><td colspan="6" class="report-empty">No hay órdenes con fecha de ejecución dentro de este período.</td></tr>`
+        }</tbody>
+      </table></div>
+    </section>
+  `);
+}
+
+function notificationsView() {
+  const notifications = [...notificationsCache].sort(
+    (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
+  );
+  return shell(`
+    <section class="intro-row notification-intro">
+      <div>
+        <p class="eyebrow">MONITOREO COMERCIAL</p>
+        <h2>Alertas de cotización y producción</h2>
+        <p>Administración recibe nuevas cotizaciones; el Comercial ve las asignadas y Producción recibe las órdenes que fueron enviadas a fabricar.</p>
+      </div>
+      <div class="notification-summary">
+        <strong>${unreadNotifications()}</strong>
+        <span>sin leer</span>
+      </div>
+    </section>
+    ${
+      notifications.length
+        ? `<section class="card notification-list">
+            ${notifications
+              .map(
+                (notification) => `<article class="notification-row ${
+                  notification.readAt ? "" : "unread"
+                }">
+                  <span class="notification-marker" aria-hidden="true"></span>
+                  <div class="notification-copy">
+                    <div>
+                      <h3>${safe(notification.title)}</h3>
+                      <time>${new Date(notification.createdAt).toLocaleString(
+                        "es-CL",
+                      )}</time>
+                    </div>
+                    <p>${safe(notification.message)}</p>
+                  </div>
+                  <div class="notification-actions">
+                    <button class="secondary small" data-action="open-project" data-id="${notification.projectId}" data-notification-id="${notification.id}">Abrir cotización</button>
+                    ${
+                      notification.readAt
+                        ? `<small>Leída</small>`
+                        : `<button class="ghost small" data-action="mark-notification" data-id="${notification.id}">Marcar leída</button>`
+                    }
+                  </div>
+                </article>`,
+              )
+              .join("")}
+          </section>`
+        : `<section class="card empty-state large"><span>♢</span><h2>Aún no hay notificaciones</h2><p>La primera alerta aparecerá cuando se guarde una nueva cotización.</p></section>`
+    }
+  `);
+}
+
+function bulkUserPreviewHtml() {
+  if (!bulkUserPreview) return "";
+  return `<div class="bulk-user-preview">
+    <div class="bulk-preview-summary">
+      <b>${bulkUserPreview.rows.length} usuario(s) válido(s)</b>
+      <span>${bulkUserPreview.errors.length} observación(es)</span>
+    </div>
+    ${
+      bulkUserPreview.rows.length
+        ? `<div class="table-wrap"><table>
+            <thead><tr><th>Nombre</th><th>Correo</th><th>Perfil</th><th>Empresa</th><th>Activo</th></tr></thead>
+            <tbody>${bulkUserPreview.rows
+              .slice(0, 20)
+              .map(
+                (user) => `<tr>
+                  <td><b>${safe(user.fullName)}</b></td>
+                  <td>${safe(user.email)}</td>
+                  <td>${safe(roleLabels[user.role])}</td>
+                  <td>${safe(user.clientName || "—")}</td>
+                  <td>${user.active ? "Sí" : "No"}</td>
+                </tr>`,
+              )
+              .join("")}</tbody>
+          </table></div>
+          ${
+            bulkUserPreview.rows.length > 20
+              ? `<small>Se muestran las primeras 20 filas de ${bulkUserPreview.rows.length}.</small>`
+              : ""
+          }`
+        : ""
+    }
+    ${
+      bulkUserPreview.errors.length
+        ? `<ul class="bulk-user-errors">${bulkUserPreview.errors
+            .slice(0, 12)
+            .map((error) => `<li>${safe(error)}</li>`)
+            .join("")}</ul>`
+        : ""
+    }
+    <button class="primary" data-action="confirm-user-import" ${
+      bulkUserPreview.rows.length ? "" : "disabled"
+    }>Crear ${bulkUserPreview.rows.length} usuario(s)</button>
+  </div>`;
+}
+
+function usersView() {
+  return shell(`
+    <section class="intro-row">
+      <div><p class="eyebrow">CONTROL DE ACCESO</p><h2>Usuarios diferenciados</h2><p>Administrador, Comercial, Producción y Cliente tienen permisos distintos.</p></div>
+    </section>
+    <div class="users-layout">
+      <section class="card">
+        <div class="section-title"><span>＋</span><div><h3>Crear usuario</h3><p>La clave inicial requiere al menos 10 caracteres.</p></div></div>
+        <form id="user-form" class="access-form">
+          <label>Nombre completo <em>*</em><input name="fullName" required /></label>
+          <label>Correo <em>*</em><input name="email" type="email" required /></label>
+          <label>Perfil <em>*</em><select name="role" required>
+            ${Object.entries(roleLabels)
+              .map(([value, label]) => `<option value="${value}">${label}</option>`)
+              .join("")}
+          </select></label>
+          <label>Cliente o empresa<small>Útil para el perfil Cliente.</small><input name="clientName" /></label>
+          <label>Teléfono<small>Obligatorio solo para autoregistro de Cliente.</small><input name="phone" type="tel" /></label>
+          <label>Clave inicial <em>*</em><input name="password" type="password" minlength="10" required /></label>
+          <button class="primary" type="submit">Crear usuario</button>
+        </form>
+      </section>
+      <section class="card">
+        <div class="section-title"><span>♙</span><div><h3>Usuarios registrados</h3><p>${usersCache.length} cuenta(s).</p></div></div>
+        <div class="user-list">
+          ${usersCache
+            .map(
+              (user) => `<article class="user-row">
+                <div><b>${safe(user.fullName)}</b><span>${safe(user.email)} · ${roleLabels[user.role]}</span></div>
+                <span class="account-state ${user.active ? "" : "inactive"}">${user.active ? "Activo" : "Inactivo"}${user.mustChangePassword ? " · Clave temporal" : ""}</span>
+                <div class="user-controls">
+                  <label>Perfil<select data-user-role="${user.id}">
+                    ${Object.entries(roleLabels).map(([value, label]) => `<option value="${value}" ${value === user.role ? "selected" : ""}>${label}</option>`).join("")}
+                  </select></label>
+                  <form class="password-reset-form" data-user-id="${user.id}">
+                    <input name="password" type="password" minlength="10" required placeholder="Nueva clave" aria-label="Nueva clave para ${safe(user.fullName)}" />
+                    <button class="secondary small" type="submit">Cambiar clave</button>
+                  </form>
+                  ${
+                    user.id !== auth.user.id
+                      ? `<button class="secondary small" data-action="toggle-user" data-id="${user.id}" data-active="${user.active ? "true" : "false"}">${user.active ? "Desactivar" : "Activar"}</button>`
+                      : `<small>Tu cuenta</small>`
+                  }
+                </div>
+              </article>`,
+            )
+            .join("")}
+        </div>
+      </section>
+      <section class="card users-import-card">
+        <div class="section-title">
+          <span>⇧</span>
+          <div>
+            <h3>Importar usuarios desde Excel</h3>
+            <p>Máximo 200 usuarios por archivo. Las claves importadas son temporales.</p>
+          </div>
+        </div>
+        <div class="bulk-import-layout">
+          <label class="dropzone compact-dropzone">
+            <input type="file" id="user-excel-file" accept=".xlsx" />
+            <strong>Seleccionar plantilla completada</strong>
+            <span>Se validarán correos, perfiles, claves y duplicados.</span>
+          </label>
+          <div class="bulk-import-help">
+            <b>Columnas requeridas</b>
+            <span>nombre_completo · correo · perfil · cliente_empresa · clave_temporal · activo</span>
+            <a class="text-button" href="/Plantilla_Usuarios_Casa_Diseno.xlsx" download="Plantilla_Usuarios_Casa_Diseno.xlsx">↓ Descargar plantilla de usuarios</a>
+          </div>
+        </div>
+        ${bulkUserPreviewHtml()}
+      </section>
+      <section class="card role-access-card">
+        <div class="section-title">
+          <span>▧</span>
+          <div><h3>Imágenes masivas de productos</h3><p>Sube un solo ZIP con hasta 500 imágenes nombradas con el código del tablero o tapacanto.</p></div>
+        </div>
+        <div class="bulk-import-layout">
+          <label class="dropzone compact-dropzone">
+            <input type="file" id="product-images-zip" accept=".zip,application/zip" />
+            <strong>Seleccionar ZIP de imágenes</strong>
+            <span>Ejemplo: 2-EGGER-1504.jpg · máximo 2,5 MB por imagen</span>
+          </label>
+          <div class="bulk-import-help">
+            <b>Ya no debes cargar 200 archivos en GitHub</b>
+            <span>El administrador carga un único ZIP aquí y las imágenes quedan guardadas en PostgreSQL.</span>
+            ${
+              imageImportResult
+                ? `<strong>${imageImportResult.imported} imagen(es) incorporada(s) · ${imageImportResult.rejected} rechazada(s)</strong>`
+                : ""
+            }
+          </div>
+        </div>
+      </section>
+      <section class="card role-access-card">
+        <div class="section-title">
+          <span>⌘</span>
+          <div><h3>Accesos definidos por perfil</h3><p>El Administrador puede cambiar el perfil desde el listado superior.</p></div>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Perfil</th><th>Proyectos visibles</th><th>Acciones principales</th></tr></thead>
+          <tbody>
+            <tr><td><b>Administrador</b></td><td>Todos</td><td>Crea usuarios, visualiza y edita todo el flujo, catálogo, CRM, precios y documentos.</td></tr>
+            <tr><td><b>Comercial</b></td><td>Propios y asignados</td><td>Pasa Cotización a Facturación y luego a Facturado y pagado; producción queda en consulta.</td></tr>
+            <tr><td><b>Producción</b></td><td>Todos los proyectos</td><td>Consulta las etapas previas e interviene desde Facturado y pagado hasta Entregado.</td></tr>
+            <tr><td><b>Cliente</b></td><td>Solo sus cotizaciones</td><td>Consulta catálogo, cotiza, guarda, descarga y designa Comercial sin cambiar estados.</td></tr>
+            <tr><td><b>Visitante</b></td><td>Sin cuenta</td><td>Consulta catálogo y precios, envía cotización sin descargar PDF; Administración recibe la alerta.</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+    </div>
+  `);
 }
 
 function stepFooter(back, nextLabel) {
@@ -501,13 +1813,74 @@ function stepFooter(back, nextLabel) {
   </footer>`;
 }
 
+function applyProductFilter(value = "") {
+  const query = String(value).trim().toLowerCase();
+  document.querySelectorAll(".product[data-search-text]").forEach((product) => {
+    product.hidden = Boolean(query) && !product.dataset.searchText.includes(query);
+  });
+}
+
+function renderEnhancements() {
+  document.querySelectorAll(".material-image").forEach((image) => {
+    const fallback = () => {
+      if (
+        image.dataset.fallback &&
+        !image.dataset.fallbackUsed &&
+        image.src !== new URL(image.dataset.fallback, window.location.href).href
+      ) {
+        image.dataset.fallbackUsed = "true";
+        image.src = image.dataset.fallback;
+        return;
+      }
+      image.classList.add("missing");
+    };
+    image.addEventListener("error", fallback);
+    if (image.complete && !image.naturalWidth) fallback();
+  });
+  applyProductFilter(state.productSearch);
+}
+
 function render() {
+  if (auth.loading) {
+    app.innerHTML = `<main class="access-page"><section class="access-brand"><img src="./logo-casa-diseno.png" alt="Casa Diseño Multiespacio" /><p>Preparando acceso seguro…</p></section></main>`;
+    return;
+  }
+  if (!auth.user && !auth.visitor) {
+    app.innerHTML = accessView();
+    return;
+  }
+  if (auth.user?.mustChangePassword) {
+    app.innerHTML = passwordChangeView();
+    return;
+  }
   if (state.view === "projects") {
     app.innerHTML = projectsView();
+    renderEnhancements();
+    return;
+  }
+  if (state.view === "catalog") {
+    app.innerHTML = catalogView();
+    renderEnhancements();
+    return;
+  }
+  if (state.view === "production") {
+    app.innerHTML = productionDashboardView();
+    renderEnhancements();
+    return;
+  }
+  if (state.view === "users") {
+    app.innerHTML = usersView();
+    renderEnhancements();
+    return;
+  }
+  if (state.view === "notifications") {
+    app.innerHTML = notificationsView();
+    renderEnhancements();
     return;
   }
   const views = [projectStep, materialStep, piecesStep, edgeStep, optimizeStep];
   app.innerHTML = shell(views[state.step]());
+  renderEnhancements();
   if (state.step === 4 && latestResult) {
     requestAnimationFrame(() => {
       const logo = document.querySelector(".brand-logo");
@@ -515,7 +1888,13 @@ function render() {
         latestResult.plates.forEach((plate) => {
           const canvas = document.querySelector(`#plan-${plate.index}`);
           if (canvas) {
-            drawCutPlan(canvas, plate, selectedMaterial(), edgeBands, logo);
+            drawCutPlan(canvas, plate, plate.material, edgeBands, logo, {
+              projectId: state.projectId,
+              project: state.project,
+              statusLabel: statusLabels[state.project.status],
+              createdBy: auth.user?.fullName,
+              generatedAt: new Date().toLocaleString("es-CL"),
+            });
           }
         });
       drawPlans();
@@ -526,34 +1905,254 @@ function render() {
   }
 }
 
+function nextPieceCode(pieces = state.pieces) {
+  const highest = pieces.reduce((max, piece) => {
+    const match = String(piece.code || "").match(/(\d+)$/);
+    return Math.max(max, match ? Number(match[1]) : 0);
+  }, 0);
+  return `P-${String(highest + 1).padStart(3, "0")}`;
+}
+
+function projectCode(id = state.projectId) {
+  return `COT-${String(id || "")
+    .replaceAll("-", "")
+    .slice(0, 8)
+    .toUpperCase()}`;
+}
+
+function pieceEdgeDescription(piece) {
+  const positions = [
+    ["top", "L1"],
+    ["bottom", "L2"],
+    ["left", "A1"],
+    ["right", "A2"],
+  ];
+  return positions
+    .map(([side, label]) => {
+      const edge = edgeBands.find((item) => item.id === piece.edges?.[side]);
+      return edge
+        ? `${label}: ${edge.sku} · ${String(edge.thickness).replace(".", ",")} mm`
+        : `${label}: sin tapacanto`;
+    })
+    .join(" | ");
+}
+
+function labelRows() {
+  assignPieceCodes(state.pieces);
+  return state.pieces.flatMap((piece) =>
+    Array.from({ length: Math.max(1, Number(piece.quantity) || 1) }, (_, index) => ({
+      ...piece,
+      unit: index + 1,
+      edgeDescription: pieceEdgeDescription(piece),
+    })),
+  );
+}
+
+function exportLabelsPdf() {
+  const rows = labelRows();
+  if (!rows.length) {
+    notify("No hay piezas para generar etiquetas.", "error");
+    return;
+  }
+  const pdf = new jsPDF({
+    orientation: "portrait",
+    unit: "mm",
+    format: [50, 70],
+  });
+  rows.forEach((piece, index) => {
+    if (index) pdf.addPage([50, 70], "portrait");
+    pdf.setDrawColor(20, 32, 45);
+    pdf.setLineWidth(0.4);
+    pdf.rect(2, 2, 46, 66);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(7);
+    pdf.text("CASA DISEÑO MULTIESPACIO", 4, 6);
+    pdf.setLineWidth(0.2);
+    pdf.line(4, 8, 46, 8);
+    pdf.setFontSize(8.5);
+    pdf.text(fittedPdfText(pdf, state.project.clientName, 42), 4, 13);
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(6);
+    pdf.text(`Proyecto: ${projectCode()}`, 4, 17);
+    pdf.text(`Pieza: ${piece.code} · ${piece.unit}/${piece.quantity}`, 4, 21);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(8);
+    pdf.text(
+      fittedPdfText(pdf, piece.name || "Elemento sin nombre", 42),
+      4,
+      26,
+    );
+    pdf.setFontSize(12);
+    pdf.text(`${millimeters(piece.length)} × ${millimeters(piece.width)} mm`, 4, 33);
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(5.8);
+    const edgeLines = [
+      ["top", "L1 · Superior"],
+      ["bottom", "L2 · Inferior"],
+      ["left", "A1 · Izquierdo"],
+      ["right", "A2 · Derecho"],
+    ];
+    let y = 39;
+    edgeLines.forEach(([side, label]) => {
+      const edge = edgeBands.find((item) => item.id === piece.edges?.[side]);
+      pdf.setFont("helvetica", edge ? "bold" : "normal");
+      pdf.text(
+        fittedPdfText(
+          pdf,
+          `${label}: ${
+            edge
+              ? `${edge.sku} · ${String(edge.thickness).replace(".", ",")} mm`
+              : "sin tapacanto"
+          }`,
+          42,
+        ),
+        4,
+        y,
+      );
+      y += 5;
+    });
+    const material = materials.find((item) => item.id === piece.materialId);
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(5.5);
+    pdf.text(
+      fittedPdfText(
+        pdf,
+        `Tablero: ${material?.sku || "S/I"} · ${material?.name || ""}`,
+        42,
+      ),
+      4,
+      62,
+    );
+    pdf.text("Formato térmico 50 × 70 mm", 4, 66);
+  });
+  pdf.save(`Etiquetas_${projectCode()}.pdf`);
+}
+
+function dimensionLimits(grain, material = selectedMaterial()) {
+  if (!material) {
+    return {
+      maxLength: 9999,
+      maxWidth: 9999,
+      note: "Selecciona un tablero para aplicar sus límites.",
+    };
+  }
+  if (grain === "transversal") {
+    return {
+      maxLength: material.plateWidth,
+      maxWidth: material.plateLength,
+      note: `Máximo con veta transversal: ${material.plateWidth} × ${material.plateLength} mm.`,
+    };
+  }
+  if (grain === "sin-veta") {
+    const maximum = Math.max(material.plateLength, material.plateWidth);
+    return {
+      maxLength: maximum,
+      maxWidth: maximum,
+      note: `Debe caber en ${material.plateLength} × ${material.plateWidth} mm; se permite girar la pieza.`,
+    };
+  }
+  return {
+    maxLength: material.plateLength,
+    maxWidth: material.plateWidth,
+    note: `Máximo con veta longitudinal: ${material.plateLength} × ${material.plateWidth} mm.`,
+  };
+}
+
+function updateDimensionInputs(
+  grain,
+  materialId = document.querySelector(
+    '#piece-form select[name="materialId"]',
+  )?.value,
+) {
+  const limits = dimensionLimits(grain, selectedMaterial(materialId));
+  const lengthInput = document.querySelector('#piece-form input[name="length"]');
+  const widthInput = document.querySelector('#piece-form input[name="width"]');
+  const note = document.querySelector("#dimension-limit-note");
+  if (lengthInput) lengthInput.max = String(limits.maxLength);
+  if (widthInput) widthInput.max = String(limits.maxWidth);
+  if (note) note.textContent = limits.note;
+}
+
 function addPiece(form) {
   const data = new FormData(form);
   const length = Number(data.get("length"));
   const width = Number(data.get("width"));
   const quantity = Number(data.get("quantity"));
-  if (
-    !String(data.get("code")).trim() ||
-    !String(data.get("name")).trim() ||
-    length <= 0 ||
-    width <= 0 ||
-    quantity <= 0
-  ) {
+  const grain = String(data.get("grain") || "sin-veta");
+  const materialId = String(data.get("materialId") || "");
+  const material = selectedMaterial(materialId);
+  if (length <= 0 || width <= 0 || quantity <= 0) {
     notify("Revisa los datos obligatorios de la pieza.", "error");
     return;
   }
-  state.defaultGrain = String(data.get("grain") || "sin-veta");
+  if (!material || !state.materialIds.includes(material.id)) {
+    notify("Selecciona un tablero válido para la pieza.", "error");
+    return;
+  }
+  if (!pieceFitsMaterial({ length, width, grain }, material)) {
+    notify(
+      `La pieza no cabe en la plancha de ${material.plateLength} × ${material.plateWidth} mm con la veta seleccionada.`,
+      "error",
+    );
+    return;
+  }
+  state.defaultGrain = grain;
   state.pieces.push({
     id: crypto.randomUUID(),
-    code: String(data.get("code")).trim(),
+    code: "",
     name: String(data.get("name")).trim(),
     length,
     width,
     quantity,
     grain: state.defaultGrain,
+    materialId: material.id,
     notes: String(data.get("notes") || "").trim(),
     edges: { top: null, right: null, bottom: null, left: null },
   });
   notify("Pieza agregada.");
+}
+
+function updatePieceField(target) {
+  const piece = state.pieces.find((item) => item.id === target.dataset.id);
+  if (!piece) return;
+  const field = target.dataset.pieceField;
+  const previous = piece[field];
+  const value = Number(target.value);
+  const isQuantity = field === "quantity";
+  if (
+    !["length", "width", "quantity"].includes(field) ||
+    !Number.isFinite(value) ||
+    value < 1 ||
+    (isQuantity && !Number.isInteger(value))
+  ) {
+    target.value = String(previous);
+    notify(
+      isQuantity
+        ? "La cantidad debe ser un número entero mayor que cero."
+        : "La dimensión debe ser mayor que cero.",
+      "error",
+    );
+    return;
+  }
+  const material = materials.find((item) => item.id === piece.materialId);
+  const candidate = { ...piece, [field]: value };
+  if (!isQuantity && !pieceFitsMaterial(candidate, material)) {
+    target.value = String(previous);
+    notify(
+      `La pieza no cabe en la plancha de ${material?.plateLength || 0} × ${
+        material?.plateWidth || 0
+      } mm con la veta seleccionada.`,
+      "error",
+    );
+    return;
+  }
+  piece[field] = value;
+  latestResult = null;
+  notify(
+    isQuantity
+      ? `Cantidad de ${piece.code || piece.name || "la pieza"} actualizada.`
+      : `Dimensiones de ${piece.code || piece.name || "la pieza"} actualizadas.`,
+  );
 }
 
 function normalizeHeader(value) {
@@ -561,114 +2160,518 @@ function normalizeHeader(value) {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .trim()
-    .toLowerCase();
-}
-
-function pick(row, names) {
-  const normalized = Object.fromEntries(
-    Object.entries(row).map(([key, value]) => [normalizeHeader(key), value]),
-  );
-  return names.map(normalizeHeader).map((name) => normalized[name]).find((value) => value !== undefined);
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
 }
 
 async function importExcel(file) {
   try {
-    const buffer = await file.arrayBuffer();
-    const workbook = XLSX.read(buffer);
-    const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], {
-      defval: "",
+    const table = await readSheet(file, "Piezas");
+    const imported = parsePieceImportTable(table, {
+      catalogMaterials: materials,
+      catalogEdges: edgeBands,
+      fallbackMaterialId: state.materialId,
+      idFactory: () => crypto.randomUUID(),
     });
-    const valid = [];
-    const errors = [];
-    rows.forEach((row, index) => {
-      const code = String(pick(row, ["codigo", "código", "code"]) || "").trim();
-      const name = String(pick(row, ["nombre", "pieza", "name"]) || "").trim();
-      const length = Number(pick(row, ["largo", "length"]));
-      const width = Number(pick(row, ["ancho", "width"]));
-      const quantity = Number(pick(row, ["cantidad", "qty"]));
-      const rawGrain = normalizeHeader(pick(row, ["veta", "grain"]) || "sin-veta");
-      const grain = rawGrain.startsWith("long")
-        ? "longitudinal"
-        : rawGrain.startsWith("trans")
-          ? "transversal"
-          : "sin-veta";
-      if (!code || !name || length <= 0 || width <= 0 || quantity <= 0) {
-        errors.push(`Fila ${index + 2}: faltan código, nombre, medidas o cantidad.`);
-        return;
+
+    if (imported.rows.length) {
+      state.pieces.push(...imported.rows);
+      const selectedIds = new Set(state.materialIds || []);
+      imported.materialIds.forEach((id) => selectedIds.add(id));
+      state.materialIds = [...selectedIds];
+      if (!state.materialId) state.materialId = imported.materialIds[0] || "";
+      const firstImportedMaterial = materials.find(
+        (item) => item.id === imported.materialIds[0],
+      );
+      if (!state.categoryId && firstImportedMaterial) {
+        state.categoryId = firstImportedMaterial.categoryId;
       }
-      valid.push({
-        id: crypto.randomUUID(),
-        code,
-        name,
-        length,
-        width,
-        quantity,
-        grain,
-        notes: String(pick(row, ["notas", "nota", "notes"]) || ""),
-        edges: { top: null, right: null, bottom: null, left: null },
-      });
-    });
-    state.importPreview = { rows: valid, errors };
-    render();
-  } catch {
-    notify("No fue posible leer el archivo. Revisa el formato.", "error");
+      latestResult = null;
+    }
+
+    state.importPreview = {
+      errors: imported.errors,
+      fileName: file.name,
+      importedCount: imported.rows.length,
+    };
+    notify(
+      imported.rows.length
+        ? `${imported.rows.length} filas incorporadas desde Excel${imported.errors.length ? `; ${imported.errors.length} con observaciones.` : "."}`
+        : "No se incorporaron piezas. Revisa las observaciones del archivo.",
+      imported.rows.length ? "success" : "error",
+    );
+  } catch (error) {
+    notify(
+      error.message || "No fue posible leer el archivo. Revisa el formato.",
+      "error",
+    );
   }
 }
 
-function downloadTemplate() {
-  const sheet = XLSX.utils.json_to_sheet([
-    {
-      codigo: "P-001",
-      nombre: "Costado izquierdo",
-      largo: 720,
-      ancho: 560,
-      cantidad: 2,
-      veta: "longitudinal",
-      notas: "Ejemplo",
-    },
-  ]);
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, sheet, "Piezas");
-  XLSX.writeFile(workbook, "Plantilla_Piezas_Casa_Diseno.xlsx");
+function normalizeImportedRole(value) {
+  const role = normalizeHeader(value);
+  if (["admin", "administrador"].includes(role)) return "admin";
+  if (role === "comercial") return "comercial";
+  if (role === "produccion") return "produccion";
+  if (role === "cliente") return "cliente";
+  return "";
+}
+
+function parseImportedActive(value) {
+  const normalized = normalizeHeader(value);
+  if (!normalized || ["si", "true", "1", "activo", "active", "yes"].includes(normalized)) {
+    return true;
+  }
+  if (["no", "false", "0", "inactivo", "inactive"].includes(normalized)) {
+    return false;
+  }
+  return null;
+}
+
+async function importUsersExcel(file) {
+  try {
+    const table = await readSheet(file, "Usuarios");
+    if (!table.length) {
+      throw new Error("La hoja Usuarios está vacía.");
+    }
+    const headers = (table[0] || []).map((value) => String(value || ""));
+    const rows = table.slice(1).map((row) =>
+      Object.fromEntries(
+        headers.map((header, index) => [header, row[index] ?? ""]),
+      ),
+    );
+    const valid = [];
+    const errors = [];
+    const importedEmails = new Set();
+    const registeredEmails = new Set(
+      usersCache.map((user) => String(user.email || "").trim().toLowerCase()),
+    );
+
+    rows.forEach((row, index) => {
+      const sourceRow = index + 2;
+      const values = Object.values(row).map((value) => String(value ?? "").trim());
+      if (!values.some(Boolean)) return;
+
+      const fullName = String(
+        pick(row, ["nombre_completo", "nombre completo", "nombre", "full name"]) || "",
+      ).trim();
+      const email = String(
+        pick(row, ["correo", "email", "correo electronico"]) || "",
+      )
+        .trim()
+        .toLowerCase();
+      const role = normalizeImportedRole(pick(row, ["perfil", "rol", "role"]));
+      const clientName = String(
+        pick(row, [
+          "cliente_empresa",
+          "cliente empresa",
+          "empresa",
+          "cliente",
+          "client name",
+        ]) || "",
+      ).trim();
+      const password = String(
+        pick(row, [
+          "clave_temporal",
+          "clave temporal",
+          "clave",
+          "password",
+        ]) || "",
+      );
+      const active = parseImportedActive(
+        pick(row, ["activo", "active", "estado"]),
+      );
+      const rowErrors = [];
+
+      if (fullName.length < 2) rowErrors.push("falta el nombre completo");
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        rowErrors.push("el correo no es válido");
+      }
+      if (!role) rowErrors.push("el perfil no es válido");
+      if (password.length < 10) {
+        rowErrors.push("la clave temporal debe tener al menos 10 caracteres");
+      }
+      if (active === null) rowErrors.push("activo debe indicar sí o no");
+      if (importedEmails.has(email)) rowErrors.push("el correo está repetido en el archivo");
+      if (registeredEmails.has(email)) rowErrors.push("el correo ya está registrado");
+
+      if (rowErrors.length) {
+        errors.push(`Fila ${sourceRow}: ${rowErrors.join("; ")}.`);
+        return;
+      }
+      importedEmails.add(email);
+      valid.push({
+        sourceRow,
+        fullName,
+        email,
+        role,
+        clientName,
+        password,
+        active,
+      });
+    });
+
+    bulkUserPreview = { rows: valid, errors };
+    render();
+  } catch (error) {
+    notify(
+      error.message || "No fue posible leer el archivo de usuarios.",
+      "error",
+    );
+  }
+}
+
+function fittedPdfText(pdf, value, maxWidth) {
+  const text = String(value || "");
+  if (pdf.getTextWidth(text) <= maxWidth) return text;
+  let shortened = text;
+  while (
+    shortened.length > 1 &&
+    pdf.getTextWidth(`${shortened}…`) > maxWidth
+  ) {
+    shortened = shortened.slice(0, -1);
+  }
+  return `${shortened}…`;
+}
+
+function addPdfTable(
+  pdf,
+  { title, subtitle, columns, rows, useCurrentPage = false },
+) {
+  const margin = 12;
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const pageHeight = pdf.internal.pageSize.getHeight();
+  const rowHeight = 6.2;
+  let pageIndex = 0;
+  let y = 0;
+  let columnPositions = [];
+
+  const startPage = () => {
+    if (!useCurrentPage || pageIndex > 0) {
+      pdf.addPage("a4", "landscape");
+    }
+    pageIndex += 1;
+    pdf.setFillColor(23, 50, 77);
+    pdf.rect(0, 0, pageWidth, 28, "F");
+    pdf.setTextColor(255, 255, 255);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(8);
+    pdf.text("CASA DISEÑO MULTIESPACIO", margin, 9);
+    pdf.setFontSize(14);
+    pdf.text(
+      pageIndex > 1 ? `${title} · CONTINUACIÓN` : title,
+      margin,
+      17,
+    );
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(7.5);
+    const projectLine = `Proyecto: ${
+      state.project.projectName || "Sin nombre"
+    } · Cliente: ${state.project.clientName || "Sin identificar"} · Cotización: ${
+      state.projectId
+    } · Estado: ${statusLabels[state.project.status]}`;
+    pdf.text(fittedPdfText(pdf, projectLine, pageWidth - margin * 2), margin, 23);
+    pdf.setTextColor(46, 58, 69);
+    pdf.setFontSize(8);
+    pdf.text(fittedPdfText(pdf, subtitle, pageWidth - margin * 2), margin, 32);
+
+    y = 36;
+    pdf.setFillColor(226, 230, 233);
+    pdf.rect(margin, y, pageWidth - margin * 2, 7, "F");
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(37, 49, 60);
+    let x = margin;
+    columnPositions = columns.map((column) => {
+      const position = { ...column, x };
+      const textX =
+        column.align === "right" ? x + column.width - 1.5 : x + 1.5;
+      pdf.text(column.title, textX, y + 4.8, {
+        align: column.align || "left",
+      });
+      x += column.width;
+      return position;
+    });
+    y += 7;
+  };
+
+  startPage();
+  rows.forEach((row, index) => {
+    if (y + rowHeight > pageHeight - 8) {
+      startPage();
+    }
+    if (index % 2) {
+      pdf.setFillColor(247, 248, 248);
+      pdf.rect(margin, y, pageWidth - margin * 2, rowHeight, "F");
+    }
+    pdf.setDrawColor(222, 226, 229);
+    pdf.line(margin, y + rowHeight, pageWidth - margin, y + rowHeight);
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(7.2);
+    pdf.setTextColor(37, 49, 60);
+    columnPositions.forEach((column) => {
+      const rawValue =
+        typeof column.value === "function"
+          ? column.value(row)
+          : row[column.key] ?? "";
+      const text = fittedPdfText(pdf, rawValue, column.width - 3);
+      const textX =
+        column.align === "right"
+          ? column.x + column.width - 1.5
+          : column.x + 1.5;
+      pdf.text(text, textX, y + 4.2, {
+        align: column.align || "left",
+      });
+    });
+    y += rowHeight;
+  });
 }
 
 function exportPdf() {
+  if (auth.visitor) {
+    notify("La descarga PDF requiere una cuenta Cliente.", "error");
+    return;
+  }
   if (!latestResult?.plates.length) {
     notify("No hay placas para exportar.", "error");
     return;
   }
   const pdf = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+  pdf.setProperties({
+    title: `Plano de corte · ${state.project.projectName || state.project.clientName}`,
+    subject: "Plano, listado de piezas y controles de producción por tablero",
+    author: "Casa Diseño Multiespacio",
+  });
+
   latestResult.plates.forEach((plate, index) => {
-    if (index > 0) pdf.addPage("a4", "landscape");
+    if (index) pdf.addPage("a4", "landscape");
     const canvas = document.querySelector(`#plan-${plate.index}`);
-    pdf.addImage(canvas.toDataURL("image/png"), "PNG", 7, 7, 283, 193);
+    if (!canvas) return;
+    const maximumWidth = 283;
+    const maximumHeight = 194;
+    const imageScale = Math.min(
+      maximumWidth / canvas.width,
+      maximumHeight / canvas.height,
+    );
+    const imageWidth = canvas.width * imageScale;
+    const imageHeight = canvas.height * imageScale;
+    pdf.addImage(
+      canvas.toDataURL("image/png"),
+      "PNG",
+      (297 - imageWidth) / 2,
+      (210 - imageHeight) / 2,
+      imageWidth,
+      imageHeight,
+    );
+    pdf.setFont("helvetica", "normal");
+    pdf.setFontSize(6.5);
+    pdf.setTextColor(83, 94, 104);
+    pdf.text(
+      `Hoja ${index + 1} de ${latestResult.plates.length} · Plano y listado inseparables`,
+      290,
+      206,
+      { align: "right" },
+    );
   });
   pdf.save(
     `Plano_Corte_${state.project.projectName.replace(/[^a-z0-9]+/gi, "_") || "Proyecto"}.pdf`,
   );
 }
 
-app.addEventListener("submit", (event) => {
-  if (event.target.id !== "piece-form") return;
+app.addEventListener("submit", async (event) => {
   event.preventDefault();
-  addPiece(event.target);
+  const form = event.target;
+  if (form.classList.contains("schedule-form")) {
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      const payload = await api(
+        `/api/projects/${form.dataset.projectId}/schedule`,
+        {
+          method: "PATCH",
+          body: {
+            executionDate: data.executionDate || "",
+            deliveryDate: data.deliveryDate || "",
+          },
+        },
+      );
+      projectsCache = projectsCache.map((item) =>
+        item.id === payload.project.id
+          ? { ...item, ...payload.project }
+          : item,
+      );
+      notify("Agenda de producción actualizada.");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+    return;
+  }
+  if (form.id === "piece-form") {
+    addPiece(form);
+    return;
+  }
+  if (form.id === "force-password-form") {
+    const data = Object.fromEntries(new FormData(form));
+    auth.error = "";
+    if (data.password !== data.passwordConfirmation) {
+      auth.error = "Las claves no coinciden.";
+      render();
+      return;
+    }
+    try {
+      const payload = await api("/api/auth/change-password", {
+        method: "POST",
+        body: { password: data.password },
+      });
+      auth.user = payload.user;
+      state = newQuoteState();
+      await Promise.all([
+        loadProjects(),
+        loadCommercials(),
+        loadUsers(),
+        loadNotifications(),
+      ]);
+      state.view = "projects";
+    } catch (error) {
+      auth.error = error.message;
+    }
+    render();
+    return;
+  }
+  if (
+    form.id === "login-form" ||
+    form.id === "setup-form" ||
+    form.id === "register-form"
+  ) {
+    const data = Object.fromEntries(new FormData(form));
+    auth.error = "";
+    try {
+      const endpoint =
+        form.id === "setup-form"
+          ? "/api/auth/setup"
+          : form.id === "register-form"
+            ? "/api/auth/register"
+            : "/api/auth/login";
+      const payload = await api(endpoint, { method: "POST", body: data });
+      auth.user = payload.user;
+      auth.visitor = false;
+      auth.csrfToken = payload.csrfToken;
+      auth.needsSetup = false;
+      auth.mode = "login";
+      state = newQuoteState();
+      if (!auth.user.mustChangePassword) {
+        await Promise.all([
+          loadProjects(),
+          loadCommercials(),
+          loadUsers(),
+          loadNotifications(),
+        ]);
+        state.view = "projects";
+      }
+    } catch (error) {
+      auth.error = error.message;
+    }
+    render();
+    return;
+  }
+  if (form.id === "user-form") {
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      await api("/api/users", { method: "POST", body: data });
+      await loadUsers();
+      notify("Usuario creado correctamente.");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+    return;
+  }
+  if (form.classList.contains("password-reset-form")) {
+    const password = String(new FormData(form).get("password") || "");
+    try {
+      await api(`/api/users/${form.dataset.userId}`, {
+        method: "PATCH",
+        body: { password },
+      });
+      form.reset();
+      notify("Clave actualizada.");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
 });
 
 app.addEventListener("input", (event) => {
   const target = event.target;
+  if (target.dataset.contact) {
+    state.contact[target.dataset.contact] = target.value;
+    if (target.dataset.contact === "name") {
+      state.project.clientName = target.value;
+    }
+  }
   if (target.dataset.project) {
     state.project[target.dataset.project] = target.value;
   }
+  if (target.dataset.assignedTo !== undefined) {
+    state.assignedTo = target.value;
+  }
+  if (target.id === "material-search") {
+    state.productSearch = target.value;
+    applyProductFilter(target.value);
+  }
 });
 
-app.addEventListener("change", (event) => {
+app.addEventListener("change", async (event) => {
   const target = event.target;
+  if (target.dataset.pieceField) {
+    updatePieceField(target);
+    return;
+  }
+  if (target.name === "grain") {
+    updateDimensionInputs(target.value);
+  }
+  if (target.name === "materialId" && target.closest("#piece-form")) {
+    state.materialId = target.value;
+    const grain =
+      document.querySelector('#piece-form input[name="grain"]:checked')?.value ||
+      state.defaultGrain;
+    updateDimensionInputs(grain, target.value);
+  }
   if (target.dataset.project === "rut") {
     state.project.rut = formatRut(target.value);
     target.value = state.project.rut;
   }
   if (target.id === "excel-file" && target.files?.[0]) {
-    importExcel(target.files[0]);
+    await importExcel(target.files[0]);
+  }
+  if (target.id === "user-excel-file" && target.files?.[0]) {
+    await importUsersExcel(target.files[0]);
+  }
+  if (target.id === "product-images-zip" && target.files?.[0]) {
+    const file = target.files[0];
+    try {
+      const response = await fetch("/api/material-images/import", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "content-type": "application/zip",
+          "x-csrf-token": auth.csrfToken,
+        },
+        body: file,
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(payload?.error || "No fue posible cargar las imágenes.");
+      }
+      imageImportResult = {
+        imported: payload.imported?.length || 0,
+        rejected: payload.rejected?.length || 0,
+      };
+      notify(
+        `${imageImportResult.imported} imagen(es) de producto incorporada(s).`,
+      );
+    } catch (error) {
+      notify(error.message, "error");
+    }
   }
   if (target.dataset.pieceEdge) {
     const piece = state.pieces.find((item) => item.id === target.dataset.pieceEdge);
@@ -676,44 +2679,200 @@ app.addEventListener("change", (event) => {
     render();
   }
   if (target.dataset.setting) {
-    state.settings[target.dataset.setting] = Math.max(0, Number(target.value) || 0);
+    const maximum = target.dataset.setting.endsWith("Discount") ? 100 : Infinity;
+    state.settings[target.dataset.setting] = Math.min(
+      maximum,
+      Math.max(0, Number(target.value) || 0),
+    );
+    render();
+  }
+  if (target.dataset.settingText) {
+    state.settings[target.dataset.settingText] = target.value;
     render();
   }
   if (target.dataset.projectStatus) {
-    const saved = getSavedProjects();
-    const project = saved.find((item) => item.id === target.dataset.projectStatus);
+    const project = projectsCache.find(
+      (item) => item.id === target.dataset.projectStatus,
+    );
     if (project) {
-      project.project.status = target.value;
-      project.updatedAt = new Date().toISOString();
-      setSavedProjects(saved);
+      try {
+        const payload = await api(`/api/projects/${project.id}`, {
+          method: "PATCH",
+          body: { ...project, project: { ...project.project, status: target.value } },
+        });
+        projectsCache = projectsCache.map((item) =>
+          item.id === project.id ? payload.project : item,
+        );
+      } catch (error) {
+        notify(error.message, "error");
+      }
       render();
+    }
+  }
+  if (target.dataset.userRole) {
+    try {
+      await api(`/api/users/${target.dataset.userRole}`, {
+        method: "PATCH",
+        body: { role: target.value },
+      });
+      await loadUsers();
+      notify("Perfil actualizado.");
+    } catch (error) {
+      notify(error.message, "error");
     }
   }
 });
 
-app.addEventListener("click", (event) => {
+app.addEventListener("click", async (event) => {
   const button = event.target.closest("button");
   if (!button) return;
   const action = button.dataset.action;
+  if (button.dataset.catalogMaterial) {
+    const materialId = button.dataset.catalogMaterial;
+    if (state.materialIds.includes(materialId)) {
+      if (state.pieces.some((piece) => piece.materialId === materialId)) {
+        notify("Ese tablero ya tiene piezas asignadas y no puede quitarse.", "error");
+        return;
+      }
+      state.materialIds = state.materialIds.filter((id) => id !== materialId);
+    } else {
+      state.materialIds.push(materialId);
+      state.materialId = materialId;
+      notify("Tablero agregado a la cotización.");
+      return;
+    }
+    render();
+    return;
+  }
   if (button.dataset.category) {
     state.categoryId = button.dataset.category;
-    if (selectedMaterial()?.categoryId !== state.categoryId) state.materialId = "";
     render();
     return;
   }
   if (button.dataset.material) {
-    state.materialId = button.dataset.material;
+    const materialId = button.dataset.material;
+    if (state.materialIds.includes(materialId)) {
+      if (state.pieces.some((piece) => piece.materialId === materialId)) {
+        notify(
+          "No puedes quitar un tablero que ya tiene piezas asignadas.",
+          "error",
+        );
+        return;
+      }
+      state.materialIds = state.materialIds.filter((id) => id !== materialId);
+      if (state.materialId === materialId) {
+        state.materialId = state.materialIds[0] || "";
+      }
+    } else {
+      state.materialIds.push(materialId);
+      state.materialId = materialId;
+    }
     render();
     return;
   }
   if (action === "next") moveStep(1);
   if (action === "back") moveStep(-1);
   if (action === "new") {
+    state = newQuoteState();
+    render();
+  }
+  if (action === "toggle-access") {
+    auth.mode = auth.mode === "register" ? "login" : "register";
+    auth.error = "";
+    render();
+  }
+  if (action === "visitor-access") {
+    auth.visitor = true;
+    auth.error = "";
+    state = newQuoteState();
+    state.view = "catalog";
+    render();
+  }
+  if (action === "visitor-exit") {
+    auth.visitor = false;
     state = emptyState();
     render();
   }
+  if (action === "catalog") {
+    state.view = "catalog";
+    render();
+  }
+  if (action === "return-quote") {
+    state.view = "quote";
+    render();
+  }
+  if (action === "catalog-kind") {
+    state.catalogKind = button.dataset.kind === "edges" ? "edges" : "boards";
+    state.productSearch = "";
+    render();
+  }
+  if (action === "catalog-edge-group") {
+    state.catalogEdgeGroup = button.dataset.group || "";
+    state.productSearch = "";
+    render();
+  }
   if (action === "projects") {
+    try {
+      await loadProjects();
+    } catch (error) {
+      notify(error.message, "error");
+    }
     state.view = "projects";
+    render();
+  }
+  if (
+    action === "production-dashboard" &&
+    ["admin", "produccion"].includes(auth.user?.role)
+  ) {
+    try {
+      await loadProjects();
+      state.view = "production";
+      render();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+  if (action === "production-period") {
+    state.productionPeriod = button.dataset.period || "week";
+    render();
+  }
+  if (action === "users" && auth.user?.role === "admin") {
+    try {
+      await loadUsers();
+      state.view = "users";
+      render();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+  if (
+    action === "notifications" &&
+    ["admin", "comercial", "produccion"].includes(auth.user?.role)
+  ) {
+    try {
+      await Promise.all([loadNotifications(), loadProjects()]);
+      state.view = "notifications";
+      render();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+  if (action === "logout") {
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+    } catch {
+      // La sesión local se limpia incluso si ya venció en el servidor.
+    }
+    auth.user = null;
+    auth.visitor = false;
+    auth.csrfToken = "";
+    auth.error = "";
+    projectsCache = [];
+    usersCache = [];
+    notificationsCache = [];
+    commercialsCache = [];
+    bulkUserPreview = null;
+    state = emptyState();
     render();
   }
   if (action === "step") {
@@ -725,11 +2884,41 @@ app.addEventListener("click", (event) => {
     state.pieces = state.pieces.filter((piece) => piece.id !== button.dataset.id);
     render();
   }
-  if (action === "template") downloadTemplate();
-  if (action === "confirm-import" && state.importPreview) {
-    state.pieces.push(...state.importPreview.rows);
-    state.importPreview = null;
-    notify("Filas válidas incorporadas.");
+  if (action === "remove-material") {
+    const materialId = button.dataset.id;
+    if (state.pieces.some((piece) => piece.materialId === materialId)) {
+      notify("Primero elimina o reasigna las piezas de ese tablero.", "error");
+      return;
+    }
+    state.materialIds = state.materialIds.filter((id) => id !== materialId);
+    if (state.materialId === materialId) {
+      state.materialId = state.materialIds[0] || "";
+    }
+    render();
+  }
+  if (action === "confirm-user-import" && bulkUserPreview?.rows.length) {
+    try {
+      const payload = await api("/api/users/bulk", {
+        method: "POST",
+        body: { users: bulkUserPreview.rows },
+      });
+      await loadUsers();
+      const serverErrors = (payload.errors || []).map(
+        (item) =>
+          `Fila ${item.row}${item.email ? ` · ${item.email}` : ""}: ${item.error}`,
+      );
+      bulkUserPreview = serverErrors.length
+        ? { rows: [], errors: serverErrors }
+        : null;
+      notify(
+        `${payload.created?.length || 0} usuario(s) creado(s)${
+          serverErrors.length ? `; ${serverErrors.length} fila(s) con error.` : "."
+        }`,
+        serverErrors.length ? "error" : "success",
+      );
+    } catch (error) {
+      notify(error.message, "error");
+    }
   }
   if (action === "apply-all") {
     const edgeId = document.querySelector("#global-edge")?.value || null;
@@ -744,18 +2933,58 @@ app.addEventListener("click", (event) => {
     });
     render();
   }
-  if (action === "save") saveProject();
+  if (action === "save") await saveProject();
   if (action === "pdf") exportPdf();
+  if (action === "labels-pdf") exportLabelsPdf();
   if (action === "open-project") {
-    const item = getSavedProjects().find((project) => project.id === button.dataset.id);
+    if (button.dataset.notificationId) {
+      try {
+        const payload = await api(
+          `/api/notifications/${button.dataset.notificationId}/read`,
+          { method: "POST" },
+        );
+        notificationsCache = notificationsCache.map((notification) =>
+          notification.id === payload.notification.id
+            ? payload.notification
+            : notification,
+        );
+      } catch (error) {
+        notify(error.message, "error");
+        return;
+      }
+    }
+    const item = projectsCache.find((project) => project.id === button.dataset.id);
     if (item) {
+      const defaults = emptyState();
+      const materialIds = [
+        ...new Set(
+          [
+            ...(Array.isArray(item.materialIds) ? item.materialIds : []),
+            item.materialId,
+            ...(item.pieces || []).map((piece) => piece.materialId),
+          ].filter((id) => materials.some((material) => material.id === id)),
+        ),
+      ];
+      const primaryMaterialId =
+        materialIds.includes(item.materialId) ? item.materialId : materialIds[0];
       state = {
-        ...emptyState(),
+        ...defaults,
         ...item,
         project: { ...item.project },
-        pieces: item.pieces.map((piece) => ({
+        assignedTo: item.assignedTo || "",
+        materialId: primaryMaterialId || "",
+        materialIds,
+        settings: { ...defaults.settings, ...(item.settings || {}) },
+        pieces: (item.pieces || []).map((piece) => ({
           ...piece,
-          edges: { ...piece.edges },
+          materialId: piece.materialId || primaryMaterialId || "",
+          edges: {
+            top: null,
+            right: null,
+            bottom: null,
+            left: null,
+            ...(piece.edges || {}),
+          },
         })),
         view: "quote",
         step: 4,
@@ -763,6 +2992,104 @@ app.addEventListener("click", (event) => {
       render();
     }
   }
+  if (action === "mark-notification") {
+    try {
+      const payload = await api(`/api/notifications/${button.dataset.id}/read`, {
+        method: "POST",
+      });
+      notificationsCache = notificationsCache.map((notification) =>
+        notification.id === payload.notification.id
+          ? payload.notification
+          : notification,
+      );
+      render();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
+  if (action === "mark-production") {
+    const project = projectsCache.find((item) => item.id === button.dataset.id);
+    if (project) {
+      try {
+        const payload = await api(`/api/projects/${project.id}`, {
+          method: "PATCH",
+          body: {
+            ...project,
+            project: { ...project.project, status: "produccion" },
+          },
+        });
+        projectsCache = projectsCache.map((item) =>
+          item.id === project.id ? payload.project : item,
+        );
+        notify("Orden marcada en Producción.");
+      } catch (error) {
+        notify(error.message, "error");
+      }
+    }
+  }
+  if (action === "toggle-user") {
+    try {
+      await api(`/api/users/${button.dataset.id}`, {
+        method: "PATCH",
+        body: { active: button.dataset.active !== "true" },
+      });
+      await loadUsers();
+      render();
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  }
 });
 
-render();
+async function initialize() {
+  render();
+  try {
+    const setup = await api("/api/auth/setup-status");
+    auth.needsSetup = setup.needsSetup;
+    if (!setup.needsSetup) {
+      try {
+        const session = await api("/api/auth/me");
+        auth.user = session.user;
+        auth.csrfToken = session.csrfToken;
+        if (!auth.user.mustChangePassword) {
+          await Promise.all([
+            loadProjects(),
+            loadCommercials(),
+            loadUsers(),
+            loadNotifications(),
+          ]);
+          state.view = "projects";
+        }
+      } catch {
+        auth.user = null;
+      }
+    }
+  } catch (error) {
+    auth.error = `${error.message} Revisa la configuración del servicio y la base de datos.`;
+    auth.needsSetup = false;
+  } finally {
+    auth.loading = false;
+    render();
+  }
+}
+
+initialize();
+
+window.setInterval(async () => {
+  if (!["admin", "comercial", "produccion"].includes(auth.user?.role)) return;
+  try {
+    await loadNotifications();
+    if (state.view === "notifications") {
+      render();
+      return;
+    }
+    const badge = document.querySelector(".notification-badge");
+    if (badge) {
+      const unread = unreadNotifications();
+      badge.textContent = String(unread);
+      badge.hidden = unread === 0;
+    }
+  } catch {
+    // La próxima consulta vuelve a intentarlo sin interrumpir el trabajo actual.
+  }
+}, 60_000);

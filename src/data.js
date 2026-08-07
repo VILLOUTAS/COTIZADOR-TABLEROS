@@ -1,113 +1,17 @@
-export const categories = [
-  { id: "melamina-15", name: "Melamina 15 mm", icon: "▤" },
-  { id: "melamina-18", name: "Melamina 18 mm", icon: "▥" },
-  { id: "egr", name: "Tableros EGR", icon: "◫" },
-  { id: "otros", name: "Otros tableros", icon: "▧" },
-];
-
-export const materials = [
-  {
-    id: "egger-blanco-15",
-    categoryId: "melamina-15",
-    brand: "EGGER",
-    sku: "EG-BL-15",
-    name: "Blanco Liso",
-    thickness: 15,
-    plateLength: 2800,
-    plateWidth: 2070,
-    netPrice: 36500,
-    texture: "linear-gradient(135deg,#fff,#dddcd6)",
-    grainRequired: false,
-    suggestedEdgeId: "pvc04-blanco",
-  },
-  {
-    id: "egger-lino-18",
-    categoryId: "melamina-18",
-    brand: "EGGER",
-    sku: "EG-LB-18",
-    name: "Lino Blanco",
-    thickness: 18,
-    plateLength: 2800,
-    plateWidth: 2070,
-    netPrice: 54500,
-    texture: "repeating-linear-gradient(90deg,#ded8cc 0 5px,#cfc7ba 5px 6px,#e5dfd5 6px 12px)",
-    grainRequired: true,
-    suggestedEdgeId: "pvc15-lino",
-  },
-  {
-    id: "egger-toscana-18",
-    categoryId: "melamina-18",
-    brand: "EGGER",
-    sku: "EG-TO-18",
-    name: "Toscana",
-    thickness: 18,
-    plateLength: 2800,
-    plateWidth: 2070,
-    netPrice: 55900,
-    texture: "repeating-linear-gradient(2deg,#b58b61 0 8px,#c19a72 8px 10px,#a97e58 10px 15px)",
-    grainRequired: true,
-    suggestedEdgeId: "pvc15-toscana",
-  },
-  {
-    id: "egr-stylelite",
-    categoryId: "egr",
-    brand: "EGR StyleLite",
-    sku: "EGR-SL-AW",
-    name: "Arctic White",
-    thickness: 18,
-    plateLength: 2800,
-    plateWidth: 1220,
-    netPrice: 119900,
-    texture: "linear-gradient(120deg,#fff 0%,#ecebe5 45%,#fff 58%,#d4d3cd 100%)",
-    grainRequired: false,
-    suggestedEdgeId: "abs10-blanco",
-  },
-  {
-    id: "egr-petlite",
-    categoryId: "egr",
-    brand: "EGR Petlite",
-    sku: "EGR-PT-GR",
-    name: "Graphite",
-    thickness: 18,
-    plateLength: 2800,
-    plateWidth: 1220,
-    netPrice: 102500,
-    texture: "linear-gradient(135deg,#383d41,#60666a 55%,#41464a)",
-    grainRequired: false,
-    suggestedEdgeId: "abs10-grafito",
-  },
-  {
-    id: "mdf-crudo",
-    categoryId: "otros",
-    brand: "Genérico",
-    sku: "MDF-CR-18",
-    name: "MDF Crudo 18 mm",
-    thickness: 18,
-    plateLength: 2440,
-    plateWidth: 1520,
-    netPrice: 32900,
-    texture: "radial-gradient(circle at 20% 30%,#c5a27b 0 2px,transparent 3px),#b9956e",
-    grainRequired: false,
-    suggestedEdgeId: "pvc04-madera",
-  },
-];
-
-export const edgeBands = [
-  { id: "pvc04-blanco", group: "PVC 0,4 mm", material: "PVC", thickness: 0.4, sku: "DVP-P04-BL", name: "Blanco", color: "#f4f2ea", price: 280, style: "solid" },
-  { id: "pvc04-madera", group: "PVC 0,4 mm", material: "PVC", thickness: 0.4, sku: "DVP-P04-MD", name: "Madera Natural", color: "#ae8258", price: 300, style: "solid" },
-  { id: "pvc10-blanco", group: "PVC 1,0 mm", material: "PVC", thickness: 1, sku: "DVP-P10-BL", name: "Blanco", color: "#f4f2ea", price: 390, style: "double" },
-  { id: "pvc15-lino", group: "PVC 1,5 mm", material: "PVC", thickness: 1.5, sku: "DVP-P15-LB", name: "Lino Blanco", color: "#d8d1c4", price: 520, style: "dashed" },
-  { id: "pvc15-toscana", group: "PVC 1,5 mm", material: "PVC", thickness: 1.5, sku: "DVP-P15-TO", name: "Toscana", color: "#b3875e", price: 540, style: "dashed" },
-  { id: "abs10-blanco", group: "ABS 1,0 mm", material: "ABS", thickness: 1, sku: "ABS-A10-BL", name: "Blanco", color: "#f5f4ef", price: 630, style: "dashdot" },
-  { id: "abs10-grafito", group: "ABS 1,0 mm", material: "ABS", thickness: 1, sku: "ABS-A10-GR", name: "Grafito", color: "#4b5054", price: 650, style: "dashdot" },
-  { id: "abs15-negro", group: "ABS 1,5 mm", material: "ABS", thickness: 1.5, sku: "ABS-A15-NE", name: "Negro", color: "#202326", price: 730, style: "double" },
-  { id: "abs20-negro", group: "ABS 2,0 mm", material: "ABS", thickness: 2, sku: "ABS-A20-NE", name: "Negro", color: "#202326", price: 810, style: "double" },
-];
+export {
+  catalogMeta,
+  categories,
+  edgeBands,
+  materials,
+} from "./catalog.generated.js";
 
 export const statusLabels = {
   cotizacion: "Cotización",
-  venta: "Venta",
+  facturacion: "Facturación",
+  facturado_pagado: "Facturado y pagado",
   produccion: "Producción",
+  despacho: "Despacho",
+  entregado: "Entregado",
 };
 
 export const grainLabels = {
@@ -117,8 +21,8 @@ export const grainLabels = {
 };
 
 export const sides = [
-  ["top", "Superior"],
-  ["right", "Derecho"],
-  ["bottom", "Inferior"],
-  ["left", "Izquierdo"],
+  ["top", "L1 · Superior"],
+  ["bottom", "L2 · Inferior"],
+  ["left", "A1 · Izquierdo"],
+  ["right", "A2 · Derecho"],
 ];
